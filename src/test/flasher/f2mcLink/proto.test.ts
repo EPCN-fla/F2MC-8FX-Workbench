@@ -45,7 +45,7 @@ describe('f2mcLink/vendor+proto', () => {
 		const client = new F2mcLinkClient(sim);
 		const id = await client.ping();
 		equal(id, 'F2MC-LINK');
-		deepEqual(client.fwVersion, [0, 1, 0]);
+		deepEqual(client.fwVersion, [0, 3, 0]);
 	});
 
 	it('设备状态码错误不重试（安全锁）', async () => {
