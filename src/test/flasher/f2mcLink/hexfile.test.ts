@@ -6,8 +6,8 @@ import { describe, it } from 'node:test';
 import type { ChipDef } from '../../../flasher/f2mcLink/chipdef';
 import { parseHexImage } from '../../../flasher/f2mcLink/hexfile';
 
-const CHIP: ChipDef = { name: 'MB95F636H', upperLow: 0x8000, flashBytes: 36 * 1024, fram: false };
-const CHIP_8K: ChipDef = { name: 'MB95F632H', upperLow: 0xF000, flashBytes: 8 * 1024, fram: false };
+const CHIP: ChipDef = { name: 'MB95F636H', ranges: [[0x1000, 0x1FFF], [0x8000, 0xFFFF]], upperLow: 0x8000, flashBytes: 36 * 1024, fram: false };
+const CHIP_8K: ChipDef = { name: 'MB95F632H', ranges: [[0x1000, 0x1FFF], [0xF000, 0xFFFF]], upperLow: 0xF000, flashBytes: 8 * 1024, fram: false };
 
 function hexLine(addr: number, recordType: number, data: number[]): string {
 	const bytes = [data.length, (addr >> 8) & 0xFF, addr & 0xFF, recordType, ...data];
