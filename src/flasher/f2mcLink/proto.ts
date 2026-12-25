@@ -7,6 +7,9 @@
 import { ProgError } from './errors';
 import { MAX_PAYLOAD, transact, type DapTransport } from './vendor';
 
+/** 单次严重欠压授权魔数：只附加在当条擦写命令载荷末尾 */
+export const ALLOW_SEVERE = 0xA5;
+
 /** L1 命令 ID 表 */
 export const Cmd = {
 	PING: 0x01,
@@ -88,9 +91,18 @@ export class F2mcLinkClient {
 		await transact(this.transport, Cmd.ENTER_PGM, Buffer.alloc(0), 0, Timeout.ENTER_PGM);
 	}
 
-	/** ERASE(0x04)：擦除（仅 SYNCED 态可用）。addr=0x0000 整片擦除（同时解除安全锁），否则扇区擦除 */
+	/** ERASE(0x04)：擦除（SYNCED 态为 pre-init 形式，RW_MODE 态为读写模式内擦除）。addr=0x0000 整片擦除 */
 	public async erase(addr: number): Promise<void> {
-		await transact(this.transport, Cmd.ERASE, Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF]), 0, Timeout.ERASE);
+		await this.eraseWithPermission(addr, false);
+	}
+
+
+	/** 带单次严重欠压授权的 ERASE：allow=true 时载荷末尾附加唯一一个 0xA5 */
+	public async eraseWithPermission(addr: number, allow: boolean): Promise<void> {
+		const payload = allow
+			? Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, ALLOW_SEVERE])
+			: Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF]);
+		await transact(this.transport, Cmd.ERASE, payload, 0, Timeout.ERASE);
 	}
 
 	/** FLASH_INIT(0x05)：初始化目标 Flash 接口并切高速时钟（SYNCED/ERASED 可用），成功后进入 RW_MODE */
@@ -107,17 +119,31 @@ export class F2mcLinkClient {
 		await transact(this.transport, Cmd.SET_CHIP, payload, 0, Timeout.SET_CHIP);
 	}
 
-	/** 大块写（≤512B，仅 RW_MODE）：WRITE_BEGIN → WRITE_DATA×N（每包 ≤56B）→ WRITE_COMMIT */
-	public async writeBlock(addr: number, data: Buffer): Promise<void> {
+	/**
+	 * 阶段一：写缓冲装载（WRITE_BEGIN → WRITE_DATA×N），只写入编程器固件缓存，尚未向目标提交 L2 写。
+	 * 在此之后检查用户取消最安全（取消后不再 commit 即不会触达目标）。
+	 */
+	public async stageWrite(addr: number, data: Buffer): Promise<void> {
 		if (data.length === 0 || data.length > WRITE_BLOCK_MAX) {
-			throw ProgError.badParam(`writeBlock 长度 ${data.length} 超出 1..=${WRITE_BLOCK_MAX}`);
+			throw ProgError.badParam(`stageWrite 长度 ${data.length} 超出 1..=${WRITE_BLOCK_MAX}`);
 		}
 		const begin = Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, (data.length >> 8) & 0xFF, data.length & 0xFF]);
 		await transact(this.transport, Cmd.WRITE_BEGIN, begin, 0, Timeout.WRITE_BEGIN);
 		for (let offset = 0; offset < data.length; offset += MAX_PAYLOAD) {
 			await transact(this.transport, Cmd.WRITE_DATA, Buffer.from(data.subarray(offset, offset + MAX_PAYLOAD)), 0, Timeout.WRITE_DATA);
 		}
-		await transact(this.transport, Cmd.WRITE_COMMIT, Buffer.alloc(0), 0, Timeout.WRITE_COMMIT);
+	}
+
+	/** 阶段二：写提交（WRITE_COMMIT）。若收到 0x0D 被拒，固件保留完整写缓冲，确认后只需重发本方法（附 0xA5） */
+	public async commitWrite(allow: boolean): Promise<void> {
+		const payload = allow ? Buffer.from([ALLOW_SEVERE]) : Buffer.alloc(0);
+		await transact(this.transport, Cmd.WRITE_COMMIT, payload, 0, Timeout.WRITE_COMMIT);
+	}
+
+	/** 一次性大块写（≤512B，仅 RW_MODE）：stageWrite + commitWrite(false) */
+	public async writeBlock(addr: number, data: Buffer): Promise<void> {
+		await this.stageWrite(addr, data);
+		await this.commitWrite(false);
 	}
 
 	/** 大块读（≤1024B，仅 RW_MODE）：READ_BEGIN → READ_DATA×N（固件在 BEGIN 时已完成 L2 读） */
@@ -161,9 +187,14 @@ export class F2mcLinkClient {
 		return [data[0], data[1]];
 	}
 
-	/** WRITE_SECURE(0x0F)：写 0xFFFC 安全位（仅 RW_MODE），QUIT/断电复位后生效 */
+	/** WRITE_SECURE(0x0F)：写 0xFFFC=0x01 安全位（仅 RW_MODE），QUIT/断电复位后生效 */
 	public async writeSecure(): Promise<void> {
-		await transact(this.transport, Cmd.WRITE_SECURE, Buffer.alloc(0), 0, Timeout.WRITE_SECURE);
+		await this.secureWithPermission(false);
+	}
+
+	public async secureWithPermission(allow: boolean): Promise<void> {
+		const payload = allow ? Buffer.from([ALLOW_SEVERE]) : Buffer.alloc(0);
+		await transact(this.transport, Cmd.WRITE_SECURE, payload, 0, Timeout.WRITE_SECURE);
 	}
 
 	/** DISCONNECT(0x11)：上位机断开通知——固件熄 LED、状态机复位 IDLE。关闭设备前应发送 */

@@ -4,7 +4,7 @@ import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { ProgError } from '../../../flasher/f2mcLink/errors';
-import { Cmd, F2mcLinkClient } from '../../../flasher/f2mcLink/proto';
+import { ALLOW_SEVERE, Cmd, F2mcLinkClient } from '../../../flasher/f2mcLink/proto';
 import { SimProgrammer, SimState } from '../../../flasher/f2mcLink/sim';
 import { transact, type DapTransport } from '../../../flasher/f2mcLink/vendor';
 
@@ -14,6 +14,17 @@ class TimeoutTransport implements DapTransport {
 	public async dapTransfer(_request: Buffer, _timeoutMs: number): Promise<Buffer> {
 		this.calls++;
 		throw ProgError.timeout();
+	}
+}
+
+
+/** 记录请求帧并按脚本返回响应的模拟传输层 */
+class ClientScriptTransport implements DapTransport {
+	public readonly requests: Buffer[] = [];
+	public constructor(private readonly handler: (request: Buffer, callIndex: number) => Buffer) {}
+	public async dapTransfer(request: Buffer, _timeoutMs: number): Promise<Buffer> {
+		this.requests.push(Buffer.from(request));
+		return this.handler(request, this.requests.length);
 	}
 }
 
@@ -123,5 +134,50 @@ describe('f2mcLink/vendor+proto', () => {
 			client.writeBlock(0x8000, Buffer.from([1, 2, 3])),
 			(error: ProgError) => error.kind === 'deviceStatus'
 		);
+	});
+
+	it('0xA5 单次授权载荷精确编码在 ERASE / WRITE_COMMIT / WRITE_SECURE 末尾，默认命令不带', async () => {
+		const t = new ClientScriptTransport(() => Buffer.from([0x80, 0x00]));
+		const client = new F2mcLinkClient(t);
+		await client.eraseWithPermission(0x1234, true);
+		await client.eraseWithPermission(0x1234, false);
+		await client.commitWrite(true);
+		await client.commitWrite(false);
+		await client.secureWithPermission(true);
+		await client.writeSecure();
+
+		deepEqual(t.requests.map(frame => [...frame]), [
+			[0x80, 0x04, 0x03, 0x00, 0x12, 0x34, ALLOW_SEVERE],
+			[0x80, 0x04, 0x02, 0x00, 0x12, 0x34],
+			[0x80, 0x08, 0x01, 0x00, ALLOW_SEVERE],
+			[0x80, 0x08, 0x00, 0x00],
+			[0x80, 0x0F, 0x01, 0x00, ALLOW_SEVERE],
+			[0x80, 0x0F, 0x00, 0x00]
+		]);
+	});
+
+	it('stageWrite 与 commitWrite 分离：WRITE_COMMIT 被 0x0D 拒绝后只重发 COMMIT 不重传写缓冲', async () => {
+		const t = new ClientScriptTransport(request => {
+			if (request[1] === Cmd.WRITE_COMMIT) {
+				const commits = t.requests.filter(r => r[1] === Cmd.WRITE_COMMIT).length;
+				if (commits === 1) {
+					return Buffer.from([0x80, 0x0D, 0x10, 0x0E]); // 第一次 commit 回 3600 mV 欠压拒绝
+				}
+			}
+			return Buffer.from([0x80, 0x00]);
+		});
+		const client = new F2mcLinkClient(t);
+		await client.stageWrite(0x8000, Buffer.alloc(100, 0x5A));
+		await rejects(client.commitWrite(false), (error: ProgError) => error.kind === 'lowVoltage' && error.mv === 3600);
+		await client.commitWrite(true);
+
+		const beginCount = t.requests.filter(r => r[1] === Cmd.WRITE_BEGIN).length;
+		const dataCount = t.requests.filter(r => r[1] === Cmd.WRITE_DATA).length;
+		const commitFrames = t.requests.filter(r => r[1] === Cmd.WRITE_COMMIT);
+		equal(beginCount, 1);
+		equal(dataCount, 2); // 100 = 56 + 44
+		equal(commitFrames.length, 2);
+		deepEqual([...commitFrames[0]], [0x80, 0x08, 0x00, 0x00]);
+		deepEqual([...commitFrames[1]], [0x80, 0x08, 0x01, 0x00, 0xA5]);
 	});
 });

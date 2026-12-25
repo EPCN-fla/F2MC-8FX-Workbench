@@ -39,6 +39,45 @@ const CMD_NAMES: Record<number, string> = {
 	0x14: 'GET_POWER'
 };
 
+/** 对应固件 GET_POWER 的电压分级（测量位置为开关后的 5V_OUT，不是 MCU 引脚） */
+export const PowerGrade = {
+	Off: 0,
+	Normal: 1,
+	Drop: 2,
+	Warning: 3,
+	Severe: 4,
+	UnderVoltage: 5,
+	OverVoltage: 6,
+	AdcError: 7
+} as const;
+export type PowerGrade = (typeof PowerGrade)[keyof typeof PowerGrade];
+
+/** 按 mV 计算电压分级（与固件 pwr_grade / 官方 PowerGrade::from_mv 完全一致；0xFFFF 优先判为 ADC 故障） */
+export function powerGradeFromMv(mv: number): PowerGrade {
+	if (mv === 0xFFFF) {
+		return PowerGrade.AdcError;
+	}
+	if (mv <= 500) {
+		return PowerGrade.Off;
+	}
+	if (mv < 3500) {
+		return PowerGrade.UnderVoltage;
+	}
+	if (mv < 3800) {
+		return PowerGrade.Severe;
+	}
+	if (mv < 4200) {
+		return PowerGrade.Warning;
+	}
+	if (mv < 4500) {
+		return PowerGrade.Drop;
+	}
+	if (mv <= 5500) {
+		return PowerGrade.Normal;
+	}
+	return PowerGrade.OverVoltage;
+}
+
 /** DAP 传输抽象：发送一个请求包（首字节为命令 ID），返回响应包 */
 export interface DapTransport {
 	/** 发送一个 DAP 请求包并等待响应（timeoutMs 毫秒） */
@@ -143,6 +182,16 @@ async function tryOnce(transport: DapTransport, request: Buffer, expectLen: numb
 	}
 	if (status === StatusCode.ABORTED) {
 		throw ProgError.cancelled();
+	}
+	if (status === StatusCode.PWR_CONFIRM) {
+		// 唯一允许确认后提交的拒绝：必须有落在严重欠压区间（3500–3799 mV）的合法 2B 读数，绝不猜测补零短包
+		if (response.length >= 4) {
+			const mv = response[2] | (response[3] << 8);
+			if (powerGradeFromMv(mv) === PowerGrade.Severe) {
+				throw ProgError.lowVoltage(mv);
+			}
+		}
+		throw ProgError.transport(`${cmdLabel}: 严重欠压响应缺失或电压无效（非 3500–3799 mV）`);
 	}
 	if (status !== StatusCode.OK) {
 		throw ProgError.deviceStatus(status);

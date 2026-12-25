@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 
 import { ProgError, StatusCode } from '../../../flasher/f2mcLink/errors';
 import { Cmd } from '../../../flasher/f2mcLink/proto';
-import { ID_DAP_VENDOR0, transact, type DapTransport } from '../../../flasher/f2mcLink/vendor';
+import { ID_DAP_VENDOR0, powerGradeFromMv, PowerGrade, transact, type DapTransport } from '../../../flasher/f2mcLink/vendor';
 
 class ScriptedTransport implements DapTransport {
 	public readonly requests: Buffer[] = [];
@@ -139,6 +139,51 @@ describe('f2mcLink/vendor transact v0.3.0 纪律', () => {
 				(error: ProgError) => error.kind === 'transport' && error.preserveScene && error.message.includes('擦写结果未知，未重发')
 			);
 			equal(t.requests.length, 1);
+		}
+	});
+
+	it('PowerGrade::from_mv 边界与固件 pwr_grade 完全一致', () => {
+		const cases: Array<[number, number]> = [
+			[0, PowerGrade.Off],
+			[500, PowerGrade.Off],
+			[501, PowerGrade.UnderVoltage],
+			[3499, PowerGrade.UnderVoltage],
+			[3500, PowerGrade.Severe],
+			[3799, PowerGrade.Severe],
+			[3800, PowerGrade.Warning],
+			[4199, PowerGrade.Warning],
+			[4200, PowerGrade.Drop],
+			[4499, PowerGrade.Drop],
+			[4500, PowerGrade.Normal],
+			[5500, PowerGrade.Normal],
+			[5501, PowerGrade.OverVoltage],
+			[0xFFFF, PowerGrade.AdcError]
+		];
+		for (const [mv, expected] of cases) {
+			equal(powerGradeFromMv(mv), expected, `mv=${mv}`);
+		}
+	});
+
+	it('0x0D PWR_CONFIRM：合法 3500–3799 mV（含 64B HID 补零帧）映射为携带 mv 的 lowVoltage 且不重发/drain', async () => {
+		const padded = Buffer.alloc(64, 0);
+		padded.set([0x80, 0x0D, 0x10, 0x0E], 0); // 3600 mV
+		const t = new ScriptedTransport(() => padded);
+		await rejects(
+			transact(t, Cmd.ERASE, Buffer.from([0, 0]), 0, 500),
+			(error: ProgError) => error.kind === 'lowVoltage' && error.mv === 3600 && error.status === StatusCode.PWR_CONFIRM
+		);
+		equal(t.requests.length, 1);
+		equal(t.drainCalls, 0);
+	});
+
+	it('0x0D 携带非严重欠压读数（3499、3800、0、0xFFFF 等）归为 Transport 错误（drain 一次但绝不重发）', async () => {
+		for (const mv of [0, 500, 3499, 3800, 5000, 0xFFFF]) {
+			const lo = mv & 0xFF;
+			const hi = (mv >> 8) & 0xFF;
+			const t = new ScriptedTransport(() => Buffer.from([0x80, 0x0D, lo, hi]));
+			await rejects(transact(t, Cmd.ERASE, Buffer.from([0, 0]), 0, 500), (error: ProgError) => error.kind === 'transport');
+			equal(t.requests.length, 1);
+			equal(t.drainCalls, 1);
 		}
 	});
 });
