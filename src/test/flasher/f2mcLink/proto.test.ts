@@ -4,7 +4,7 @@ import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { ProgError } from '../../../flasher/f2mcLink/errors';
-import { ALLOW_SEVERE, Cmd, F2mcLinkClient, Timeout } from '../../../flasher/f2mcLink/proto';
+import { ALLOW_SEVERE, Cmd, F2mcLinkClient, PowerGrade, Timeout } from '../../../flasher/f2mcLink/proto';
 import { SimProgrammer, SimState } from '../../../flasher/f2mcLink/sim';
 import { transact, type DapTransport } from '../../../flasher/f2mcLink/vendor';
 
@@ -215,5 +215,57 @@ describe('f2mcLink/vendor+proto', () => {
 
 	it('ENTER_PGM 超时预算对齐 v0.3.0 为 70 s（覆盖固件 3 轮放电/上电/握手/时钟重试最坏路径）', () => {
 		equal(Timeout.ENTER_PGM, 70_000);
+	});
+
+	it('supportsPowerStatus 版本门控：>=[0,3,0] 才启用 GET_POWER', () => {
+		const client = new F2mcLinkClient(new SimProgrammer());
+		equal(client.supportsPowerStatus(), false); // 未 ping
+		const cases: Array<[[number, number, number], boolean]> = [
+			[[0, 2, 0], false], [[0, 2, 9], false], [[0, 3, 0], true], [[0, 3, 1], true], [[0, 4, 0], true], [[1, 0, 0], true]
+		];
+		for (const [ver, expected] of cases) {
+			client.fwVersion = ver;
+			equal(client.supportsPowerStatus(), expected, `ver=${ver.join('.')}`);
+		}
+	});
+
+	it('GET_POWER(0x14) 请求帧与 7B 小端解析、极值无记录与 ADC 故障处理', async () => {
+		const packets = [
+			Buffer.from([0x80, 0x00, 1, 0x88, 0x13, 0xC0, 0x12, 0xEC, 0x13]), // grade1, mv=5000, min=4800, max=5100
+			Buffer.from([0x80, 0x00, 0, 0xF4, 0x01, 0, 0, 0, 0]), // 断电 500mV，max=0 → 无极值记录
+			Buffer.from([0x80, 0x00, 7, 0xFF, 0xFF, 0, 0, 0, 0]) // ADC 故障 grade=7, mv=0xFFFF 合法
+		];
+		const t = new ClientScriptTransport(() => packets.shift()!);
+		const client = new F2mcLinkClient(t);
+
+		const p1 = await client.getPower();
+		equal(p1.grade, PowerGrade.Normal);
+		equal(p1.mv, 5000);
+		deepEqual(p1.eraseRange, [4800, 5100]);
+		deepEqual([...t.requests[0]], [0x80, 0x14, 0x00, 0x00]);
+
+		const p2 = await client.getPower();
+		equal(p2.grade, PowerGrade.Off);
+		equal(p2.mv, 500);
+		equal(p2.eraseRange, undefined);
+
+		const p3 = await client.getPower();
+		equal(p3.grade, PowerGrade.AdcError);
+		equal(p3.mv, 0xFFFF);
+	});
+
+	it('GET_POWER 对 grade 不符/min>max/max>6600/非法 mv 判传输错误且不重试不 drain', async () => {
+		const invalid = [
+			[1, 0x10, 0x0E, 0, 0, 0, 0], // grade=1 但 mv=3600 (Severe=4)
+			[1, 0x88, 0x13, 0x00, 0x14, 0x00, 0x13], // min=5120 > max=4864
+			[1, 0x88, 0x13, 0, 0, 0x04, 0x1B], // max=6916 > 6600
+			[6, 0x58, 0x1B, 0, 0, 0, 0] // mv=7000 > 6600 且非 0xFFFF
+		];
+		for (const row of invalid) {
+			const t = new ClientScriptTransport(() => Buffer.from([0x80, 0x00, ...row]));
+			const client = new F2mcLinkClient(t);
+			await rejects(client.getPower(), (error: ProgError) => error.kind === 'transport');
+			equal(t.requests.length, 1, 'GET_POWER 非法响应不得重发');
+		}
 	});
 });

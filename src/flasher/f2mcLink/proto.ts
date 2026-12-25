@@ -5,7 +5,9 @@
 // 状态机：IDLE →(ENTER_PGM)→ SYNCED →(ERASE)→ ERASED →(FLASH_INIT)→ RW_MODE。
 
 import { ProgError } from './errors';
-import { MAX_PAYLOAD, transact, type DapTransport } from './vendor';
+import { MAX_PAYLOAD, powerGradeFromMv, PowerGrade, transact, type DapTransport, type PowerStatus } from './vendor';
+
+export { PowerGrade, powerGradeFromMv, powerGradeLabel, formatPowerStatus, type PowerStatus } from './vendor';
 
 /** 单次严重欠压授权魔数：只附加在当条擦写命令载荷末尾 */
 export const ALLOW_SEVERE = 0xA5;
@@ -30,7 +32,8 @@ export const Cmd = {
 	SEND_BREAK: 0x10,
 	DISCONNECT: 0x11,
 	ABORT: 0x12,
-	SET_CHIP: 0x13
+	SET_CHIP: 0x13,
+	GET_POWER: 0x14
 } as const;
 
 /** 各命令的单条响应等待超时（毫秒）；ERASE 上限 90 s（固件侧 60 s + 余量），ENTER_PGM 上限 70 s（固件 3 轮冷启动最坏约 58 s + 余量） */
@@ -48,6 +51,7 @@ export const Timeout = {
 	CR_TRIM_WRITE: 2_000,
 	QUIT: 2_000,
 	RESET_RUN: 15_000,
+	GET_POWER: 1_000,
 	GET_STATE: 1_000,
 	WRITE_SECURE: 2_000,
 	SEND_BREAK: 1_000,
@@ -85,6 +89,32 @@ export class F2mcLinkClient {
 		const data = await transact(this.transport, Cmd.PING, Buffer.alloc(0), 12, Timeout.PING);
 		this.fwVersion = [data[9], data[10], data[11]];
 		return data.subarray(0, 9).toString('latin1');
+	}
+
+	/** 固件版本是否 >= v0.3.0（支持 GET_POWER、分级电压查询与断电确认重试；旧固件对 0x14 回 BAD_PARAM 而非 UNSUPPORTED） */
+	public supportsPowerStatus(): boolean {
+		const v = this.fwVersion;
+		if (!v) {
+			return false;
+		}
+		return v[0] > 0 || (v[0] === 0 && (v[1] > 3 || (v[1] === 3 && v[2] >= 0)));
+	}
+
+	/** GET_POWER(0x14)：只读 PB0 电压与最近擦除极值；不切换电源、不修改编程状态，锁片也可查 */
+	public async getPower(): Promise<PowerStatus> {
+		const data = await transact(this.transport, Cmd.GET_POWER, Buffer.alloc(0), 7, Timeout.GET_POWER);
+		const mv = data[1] | (data[2] << 8);
+		const min = data[3] | (data[4] << 8);
+		const max = data[5] | (data[6] << 8);
+		const grade = powerGradeFromMv(mv);
+		if (grade !== data[0] || min > max || max > 6600 || (mv > 6600 && mv !== 0xFFFF)) {
+			throw ProgError.transport('GET_POWER 电压或分级无效');
+		}
+		const status: PowerStatus = { grade, mv };
+		if (max !== 0) {
+			status.eraseRange = [min, max];
+		}
+		return status;
 	}
 
 	/** SET_POWER(0x02)：目标供电开关 */

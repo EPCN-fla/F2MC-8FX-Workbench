@@ -78,6 +78,46 @@ export function powerGradeFromMv(mv: number): PowerGrade {
 	return PowerGrade.OverVoltage;
 }
 
+export function powerGradeLabel(grade: PowerGrade): string {
+	switch (grade) {
+		case PowerGrade.Off:
+			return '已断电';
+		case PowerGrade.Normal:
+			return '正常';
+		case PowerGrade.Drop:
+			return '轻微压降';
+		case PowerGrade.Warning:
+			return '欠压警告';
+		case PowerGrade.Severe:
+			return '严重欠压';
+		case PowerGrade.UnderVoltage:
+			return '低于保护下限';
+		case PowerGrade.OverVoltage:
+			return '过压';
+		case PowerGrade.AdcError:
+			return 'ADC 故障';
+	}
+}
+
+export interface PowerStatus {
+	grade: PowerGrade;
+	mv: number;
+	/** 最近一次擦除末帧等待期间的极值（min–max，mV）；无记录（max=0）时为 undefined */
+	eraseRange?: [number, number];
+}
+
+export function formatPowerStatus(status: PowerStatus): string {
+	const label = powerGradeLabel(status.grade);
+	let text = `5V_OUT: ${label}`;
+	if (status.grade !== PowerGrade.AdcError) {
+		text += ` (${status.mv} mV)`;
+	}
+	if (status.eraseRange) {
+		text += `，最近擦除 ${status.eraseRange[0]}–${status.eraseRange[1]} mV`;
+	}
+	return text;
+}
+
 /** DAP 传输抽象：发送一个请求包（首字节为命令 ID），返回响应包 */
 export interface DapTransport {
 	/** 发送一个 DAP 请求包并等待响应（timeoutMs 毫秒） */
