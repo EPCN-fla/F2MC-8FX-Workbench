@@ -1,17 +1,14 @@
-// L1 vendor 命令集的强类型客户端，含 BEGIN/DATA/COMMIT 分块流。
-// 移植自 F2MC-8FX-Programmer hmi/crates/f2mc-core/src/proto.rs。
+// L1 vendor 命令集的强类型客户端，含 BEGIN/DATA/COMMIT 分块流与分级电压查询/单次授权。
+// 对齐官方 v0.3.0 hmi/crates/f2mc-core/src/proto.rs 与 docs/通信协议约定.md §3。
 //
 // 帧格式：请求 [0x80][CMD][LEN_L][LEN_H][PAYLOAD≤56B]，响应 [0x80][STATUS][DATA]。
-// 状态机：IDLE →(ENTER_PGM)→ SYNCED →(ERASE)→ ERASED →(FLASH_INIT)→ RW_MODE。
+// 状态机：IDLE →(ENTER_PGM)→ SYNCED →(ERASE)→ ERASED →(FLASH_INIT)→ RW_MODE（SYNCED 亦可直接 FLASH_INIT）。
 
 import { interfaceErrorForName } from './chipdef';
 import { ProgError } from './errors';
 import { MAX_PAYLOAD, powerGradeFromMv, PowerGrade, transact, type DapTransport, type PowerStatus } from './vendor';
 
 export { PowerGrade, powerGradeFromMv, powerGradeLabel, formatPowerStatus, type PowerStatus } from './vendor';
-
-/** 单次严重欠压授权魔数：只附加在当条擦写命令载荷末尾 */
-export const ALLOW_SEVERE = 0xA5;
 
 /** L1 命令 ID 表 */
 export const Cmd = {
@@ -61,6 +58,9 @@ export const Timeout = {
 	SET_CHIP: 1_000
 } as const;
 
+/** 单次严重欠压授权魔数：只附加在当条 ERASE / WRITE_COMMIT / CR_TRIM_WRITE / WRITE_SECURE 载荷末尾 */
+export const ALLOW_SEVERE = 0xA5;
+
 /** RESET_RUN 响应 DATA[0]：0=原生复位，其他值=断电/上电模拟复位 */
 export type ResetMode = 'native' | 'simulated';
 
@@ -77,13 +77,12 @@ function validateU16(name: string, value: number): void {
 
 /** F2MC-8FX 编程器 L1 客户端（泛型于传输层，真机/模拟器可互换） */
 export class F2mcLinkClient {
-	/** 固件版本（PING 后填充） */
+	/** 固件版本（PING 后填充；重新 PING 前先清空） */
 	public fwVersion: [number, number, number] | undefined;
 	/** CR 校准寄存器有效位掩码（MB95F63* 高三位读出恒零 → 0x1F，其余 0xFF），由 setChip 设置 */
 	public trimMask = 0xFF;
 
-	public constructor(private readonly transport: DapTransport) {
-	}
+	public constructor(private readonly transport: DapTransport) {}
 
 	/** PING(0x01)：连接握手。校验标识必须为 "F2MC-LINK" 并缓存版本 */
 	public async ping(): Promise<string> {
@@ -124,14 +123,14 @@ export class F2mcLinkClient {
 		return status;
 	}
 
-	/** SET_POWER(0x02)：目标供电开关 */
+	/** SET_POWER(0x02)：目标供电开关（显式切换无论开关都使旧会话失效） */
 	public async setPower(on: boolean): Promise<void> {
 		await transact(this.transport, Cmd.SET_POWER, Buffer.from([on ? 1 : 0]), 0, Timeout.SET_POWER);
 	}
 
 	/**
-	 * ENTER_PGM(0x03)：与目标握手进入编程模式；新版固件允许从任意状态完整重进。
-	 * 固件最多执行三轮断电、上电和握手，超时后不得立即发新命令。
+	 * ENTER_PGM(0x03)：与目标握手进入编程模式；固件 v0.3.0 允许从任意状态完整断电重进。
+	 * 内部最多执行三轮放电/上电/握手与时钟修改；失败回 IDLE（时钟第二帧报锁除外，报锁为 SYNCED）。
 	 */
 	public async enterPgm(): Promise<void> {
 		await transact(this.transport, Cmd.ENTER_PGM, Buffer.alloc(0), 0, Timeout.ENTER_PGM);
@@ -142,7 +141,6 @@ export class F2mcLinkClient {
 		await this.eraseWithPermission(addr, false);
 	}
 
-
 	/** 带单次严重欠压授权的 ERASE：allow=true 时载荷末尾附加唯一一个 0xA5 */
 	public async eraseWithPermission(addr: number, allow: boolean): Promise<void> {
 		validateU16('擦除地址', addr);
@@ -150,7 +148,7 @@ export class F2mcLinkClient {
 		await transact(this.transport, Cmd.ERASE, payload, 0, Timeout.ERASE);
 	}
 
-	/** FLASH_INIT(0x05)：初始化目标 Flash 接口并切高速时钟（SYNCED/ERASED 可用），成功后进入 RW_MODE */
+	/** FLASH_INIT(0x05)：下载内嵌 DA 并切 500 Kbps（SYNCED/ERASED 可用），成功进入 RW_MODE；失败会话回 IDLE */
 	public async flashInit(xx: number, yy: number): Promise<void> {
 		await transact(this.transport, Cmd.FLASH_INIT, Buffer.from([xx, yy]), 0, Timeout.FLASH_INIT);
 	}
@@ -237,24 +235,18 @@ export class F2mcLinkClient {
 		await transact(this.transport, Cmd.CR_TRIM_WRITE, payload, 0, Timeout.CR_TRIM_WRITE);
 	}
 
-	/**
-	 * QUIT(0x0C)：退出读写模式回 SYNCED（仅 RW_MODE 可用）。
-	 * QUIT 后握手失效（目标退回 bootloader 世界），下次擦除/读写前必须复位状态机并重新 ENTER_PGM。
-	 */
+	/** QUIT(0x0C)：退出读写模式回 SYNCED，波特率归位 62500；QUIT 后 L2 握手视为失效 */
 	public async quit(): Promise<void> {
 		await transact(this.transport, Cmd.QUIT, Buffer.alloc(0), 0, Timeout.QUIT);
 	}
 
-	/**
-	 * RESET_RUN(0x0D)：复位目标运行用户程序。
-	 * 新固件返回 DATA[0] 上报复位方式；旧固件回 UNSUPPORTED，由调用侧兼容处理。
-	 */
+	/** RESET_RUN(0x0D)：复位目标运行用户程序；新固件返回 DATA[0] 上报复位方式（v0.3.0 本板恒为模拟） */
 	public async resetRun(): Promise<ResetMode> {
 		const data = await transact(this.transport, Cmd.RESET_RUN, Buffer.alloc(0), 1, Timeout.RESET_RUN);
 		return data[0] === 0 ? 'native' : 'simulated';
 	}
 
-	/** GET_STATE(0x0E)：查询状态机。返回 [state, lastErr]：state 0=IDLE 1=SYNCED 2=ERASED 3=RW_MODE */
+	/** GET_STATE(0x0E)：查询状态机 [state, lastErr]。不可用于长命令执行期间轮询；且 SYNCED 无法区分刚握手与 QUIT 后 */
 	public async getState(): Promise<[number, number]> {
 		const data = await transact(this.transport, Cmd.GET_STATE, Buffer.alloc(0), 2, Timeout.GET_STATE);
 		return [data[0], data[1]];
