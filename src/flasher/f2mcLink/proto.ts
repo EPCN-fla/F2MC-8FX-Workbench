@@ -33,11 +33,11 @@ export const Cmd = {
 	SET_CHIP: 0x13
 } as const;
 
-/** 各命令的单条响应等待超时（毫秒）；ERASE 上限 90 s：固件侧 60 s + 余量，超时≠失败 */
+/** 各命令的单条响应等待超时（毫秒）；ERASE 上限 90 s（固件侧 60 s + 余量），ENTER_PGM 上限 70 s（固件 3 轮冷启动最坏约 58 s + 余量） */
 export const Timeout = {
 	PING: 1_000,
 	SET_POWER: 5_000,
-	ENTER_PGM: 40_000,
+	ENTER_PGM: 70_000,
 	ERASE: 90_000,
 	FLASH_INIT: 5_000,
 	WRITE_BEGIN: 1_000,

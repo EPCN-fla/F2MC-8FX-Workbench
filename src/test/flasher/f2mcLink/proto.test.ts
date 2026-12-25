@@ -212,4 +212,8 @@ describe('f2mcLink/vendor+proto', () => {
 		await rejects(client.crTrimWrite(0xFFBB, 256), (error: ProgError) => error.kind === 'badParam');
 		equal(t.requests.length, 4);
 	});
+
+	it('ENTER_PGM 超时预算对齐 v0.3.0 为 70 s（覆盖固件 3 轮放电/上电/握手/时钟重试最坏路径）', () => {
+		equal(Timeout.ENTER_PGM, 70_000);
+	});
 });
