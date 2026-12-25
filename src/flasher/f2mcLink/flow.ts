@@ -29,6 +29,12 @@ export interface FlowOptions {
 	writeSecure: boolean;
 	/** 烧录完成后复位运行 */
 	resetAfter: boolean;
+	/**
+	 * 严重欠压确认回调：仅当固件明确回 0x0D（本条尚未发 L2）或 GET_POWER 预检为严重欠压时调用。
+	 * 只有显式 resolve(true) 才授权；resolve(false)、取消令牌置位均视为拒绝。
+	 * 未提供此回调（无人值守调用）时一律不确认，直接返回 lowVoltage 错误。
+	 */
+	confirmLowVoltage?: (mv: number) => Promise<boolean>;
 }
 
 export type FlowEvent =
@@ -61,6 +67,80 @@ function checkCancel(cancel: CancelToken): void {
 	}
 }
 
+/**
+ * 任务级严重欠压写授权（对齐官方 flow.rs 的 WritePermit）：
+ * 只存在于一次顶层任务中，任务结束即销毁，绝不随连接、RW 会话或下一次任务复用。
+ */
+export class WritePermit {
+	private approved = false;
+
+	public constructor(private readonly confirmCallback?: (mv: number) => Promise<boolean>) {}
+
+	/** 仅供流程内判断当前是否已获授权（只读） */
+	public get isApproved(): boolean {
+		return this.approved;
+	}
+
+	/** 请求用户确认本次任务的严重欠压授权：显式同意后才置 approved=true，之后本任务内逐条附 0xA5 */
+	public async confirm(mv: number, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
+		checkCancel(cancel);
+		if (this.approved) {
+			return;
+		}
+		if (!this.confirmCallback) {
+			// 无人值守/无回调通道：不能代为确认（官方 CLI 语义），返回 lowVoltage 拒绝
+			throw ProgError.lowVoltage(mv);
+		}
+		let timer: ReturnType<typeof setInterval> | undefined;
+		let approved: boolean;
+		try {
+			approved = await Promise.race([
+				this.confirmCallback(mv),
+				new Promise<boolean>(resolve => {
+					timer = setInterval(() => {
+						if (cancel.cancelled) {
+							resolve(false);
+						}
+					}, 100);
+				})
+			]);
+		} finally {
+			if (timer) {
+				clearInterval(timer);
+			}
+		}
+		checkCancel(cancel);
+		if (!approved) {
+			// 用户点取消、按 Esc 或关闭弹窗：不发出待确认的擦写
+			throw ProgError.cancelled();
+		}
+		onEvent({ type: 'warn', message: `已确认严重欠压（${mv} mV），仅本次任务允许继续擦写` });
+		checkCancel(cancel);
+		this.approved = true;
+	}
+
+	/**
+	 * 提交一条擦写命令：首次以当前 approved 状态执行；若收到固件明确回包 0x0D（LowVoltage）且尚未授权，
+	 * 弹窗确认后仅重发这一条被拒命令并附 0xA5。其它任何错误（0x0C、超时、其它状态码）原样抛出绝不确认重发。
+	 */
+	public async submit(command: (allow: boolean) => Promise<void>, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
+		checkCancel(cancel);
+		try {
+			return await command(this.approved);
+		} catch (error) {
+			if (error instanceof ProgError && error.kind === 'lowVoltage' && !this.approved) {
+				if (typeof error.mv !== 'number') {
+					throw error;
+				}
+				await this.confirm(error.mv, onEvent, cancel);
+				// 放在 catch 内直接 return：重提交若仍失败（例如压降变 PWR_FAULT），立即向外抛错，绝不二次循环确认
+				return command(true);
+			}
+			throw error;
+		}
+	}
+}
+
 /** 完整烧录流程（擦除 + 写入 + 校验） */
 export async function program(
 	client: F2mcLinkClient,
@@ -71,6 +151,7 @@ export async function program(
 ): Promise<FlowReport> {
 	const t0 = Date.now();
 	const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
+	const permit = new WritePermit(opts.confirmLowVoltage);
 	const total = image.segments.reduce((sum, segment) => sum + segment.data.length, 0);
 
 	onEvent({ type: 'stage', stage: 'ping' });
@@ -90,7 +171,7 @@ export async function program(
 			throw error;
 		}
 		onEvent({ type: 'warn', message: '目标已加安全锁，执行整片擦除解锁后重试' });
-		await eraseWithRecovery(client, 0x0000, onEvent, cancel);
+		await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
 		report.unlocked = true;
 		try {
 			await enterPgmWithRecovery(client, onEvent, cancel);
@@ -104,7 +185,7 @@ export async function program(
 	checkCancel(cancel);
 
 	onEvent({ type: 'stage', stage: 'erase' });
-	await eraseWithRecovery(client, 0x0000, onEvent, cancel);
+	await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
 	checkCancel(cancel);
 
 	// FLASH_INIT（500 Kbps 切换由固件完成）
@@ -125,7 +206,9 @@ export async function program(
 		while (offset < segment.data.length) {
 			const count = Math.min(segment.data.length - offset, WRITE_BLOCK_MAX);
 			const addr = segment.start + offset;
-			await client.writeBlock(addr, segment.data.subarray(offset, offset + count));
+			await client.stageWrite(addr, segment.data.subarray(offset, offset + count));
+			checkCancel(cancel); // 数据还在编程器缓存，尚未提交目标（此处取消最安全）
+			await permit.submit(allow => client.commitWrite(allow), onEvent, cancel);
 			offset += count;
 			done += count;
 			onEvent({ type: 'progress', stage: 'write', done, total });
@@ -143,7 +226,7 @@ export async function program(
 
 	if (opts.writeSecure) {
 		onEvent({ type: 'stage', stage: 'secure' });
-		await client.writeSecure();
+		await permit.submit(allow => client.secureWithPermission(allow), onEvent, cancel);
 		await client.quit();
 		onEvent({ type: 'log', message: '已写入安全位 0xFFFC=0x01（断电复位后生效）' });
 	}
@@ -166,8 +249,10 @@ export async function program(
 export async function eraseChip(
 	client: F2mcLinkClient,
 	onEvent: (event: FlowEvent) => void,
-	cancel: CancelToken
+	cancel: CancelToken,
+	confirmLowVoltage?: (mv: number) => Promise<boolean>
 ): Promise<void> {
+	const permit = new WritePermit(confirmLowVoltage);
 	onEvent({ type: 'stage', stage: 'ping' });
 	const id = await client.ping();
 	onEvent({ type: 'log', message: `PING: ${id}，固件版本 v${client.fwVersion?.join('.') ?? '?'}` });
@@ -185,25 +270,19 @@ export async function eraseChip(
 		}
 		onEvent({ type: 'warn', message: '目标已加安全锁，直接整片擦除解锁' });
 		onEvent({ type: 'stage', stage: 'erase' });
-		await eraseWithRecovery(client, 0x0000, onEvent, cancel);
+		await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
 		onEvent({ type: 'stage', stage: 'done' });
 		return;
 	}
 	checkCancel(cancel);
 
 	onEvent({ type: 'stage', stage: 'erase' });
-	await eraseWithRecovery(client, 0x0000, onEvent, cancel);
+	await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
 	onEvent({ type: 'stage', stage: 'done' });
 }
 
 /** 镜像读回比对（跳过 0xFFBB/BC/BD 三个 CR 校准字节），返回校验字节数 */
-async function verifyImage(
-	client: F2mcLinkClient,
-	image: HexImage,
-	total: number,
-	onEvent: (event: FlowEvent) => void,
-	cancel: CancelToken
-): Promise<number> {
+async function verifyImage(client: F2mcLinkClient, image: HexImage, total: number, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<number> {
 	let verified = 0;
 	for (const segment of image.segments) {
 		let offset = 0;
@@ -236,11 +315,7 @@ async function verifyImage(
  * 会话入口：到达 SYNCED（握手有效）。
  * 新版固件允许从任意状态 ENTER_PGM，内部执行完整断电、放电、上电和握手流程。
  */
-async function sessionBeginSynced(
-	client: F2mcLinkClient,
-	onEvent: (event: FlowEvent) => void,
-	cancel: CancelToken
-): Promise<void> {
+async function sessionBeginSynced(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
 	await enterPgmWithRecovery(client, onEvent, cancel);
 }
 
@@ -273,12 +348,7 @@ async function crTrimCheck(client: F2mcLinkClient, onEvent: (event: FlowEvent) =
 }
 
 /** 等待固件从长命令中返回（GET_STATE 轮询），每秒检查取消令牌 */
-async function waitFirmware(
-	client: F2mcLinkClient,
-	onEvent: (event: FlowEvent) => void,
-	cancel: CancelToken,
-	maxSecs: number
-): Promise<void> {
+async function waitFirmware(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken, maxSecs: number): Promise<void> {
 	for (let i = 0; i < maxSecs; i++) {
 		await sleep(1000);
 		checkCancel(cancel);
@@ -298,10 +368,11 @@ async function eraseWithRecovery(
 	client: F2mcLinkClient,
 	addr: number,
 	onEvent: (event: FlowEvent) => void,
-	cancel: CancelToken
+	cancel: CancelToken,
+	permit: WritePermit
 ): Promise<void> {
 	try {
-		await client.erase(addr);
+		await permit.submit(allow => client.eraseWithPermission(addr, allow), onEvent, cancel);
 	} catch (error) {
 		if (!(error instanceof ProgError && error.kind === 'timeout')) {
 			throw error;
@@ -316,11 +387,7 @@ async function eraseWithRecovery(
  * ENTER_PGM 超时恢复：新版固件内部最多执行三轮完整断电、上电和握手，40 s 超时覆盖最坏路径。
  * 超时后不得立即发新命令，先 GET_STATE 轮询等固件返回，再报错。
  */
-async function enterPgmWithRecovery(
-	client: F2mcLinkClient,
-	onEvent: (event: FlowEvent) => void,
-	cancel: CancelToken
-): Promise<void> {
+async function enterPgmWithRecovery(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
 	try {
 		await client.enterPgm();
 	} catch (error) {
