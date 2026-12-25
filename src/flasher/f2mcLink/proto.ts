@@ -45,11 +45,14 @@ export const Timeout = {
 	WRITE_COMMIT: 5_000,
 	READ_BEGIN: 2_000,
 	READ_DATA: 1_000,
+	CR_TRIM_WRITE: 2_000,
 	QUIT: 2_000,
 	RESET_RUN: 15_000,
 	GET_STATE: 1_000,
 	WRITE_SECURE: 2_000,
+	SEND_BREAK: 1_000,
 	DISCONNECT: 1_000,
+	ABORT: 1_000,
 	SET_CHIP: 1_000
 } as const;
 
@@ -177,6 +180,16 @@ export class F2mcLinkClient {
 		return Buffer.concat(chunks);
 	}
 
+	/** CR_TRIM_WRITE(0x0B)：保留的协议命令（真机 DA 不实现 0x55 写而恒回 ACK_ERROR，校准回写请走 stageWrite+commitWrite） */
+	public async crTrimWrite(addr: number, data: number, allow = false): Promise<void> {
+		validateU16('CR 校准写地址', addr);
+		if (!Number.isInteger(data) || data < 0 || data > 0xFF) {
+			throw ProgError.badParam(`CR 校准数据 ${data} 超出字节范围`);
+		}
+		const payload = allow ? Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, data, ALLOW_SEVERE]) : Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, data]);
+		await transact(this.transport, Cmd.CR_TRIM_WRITE, payload, 0, Timeout.CR_TRIM_WRITE);
+	}
+
 	/**
 	 * QUIT(0x0C)：退出读写模式回 SYNCED（仅 RW_MODE 可用）。
 	 * QUIT 后握手失效（目标退回 bootloader 世界），下次擦除/读写前必须复位状态机并重新 ENTER_PGM。
@@ -210,8 +223,18 @@ export class F2mcLinkClient {
 		await transact(this.transport, Cmd.WRITE_SECURE, payload, 0, Timeout.WRITE_SECURE);
 	}
 
-	/** DISCONNECT(0x11)：上位机断开通知——固件熄 LED、状态机复位 IDLE。关闭设备前应发送 */
+	/** SEND_BREAK(0x10)：向目标发 UART Break（通信恢复用；擦除超时/结果未知后禁止乱发） */
+	public async sendBreak(): Promise<void> {
+		await transact(this.transport, Cmd.SEND_BREAK, Buffer.alloc(0), 0, Timeout.SEND_BREAK);
+	}
+
+	/** DISCONNECT(0x11)：断开通知（熄 LED、复位 IDLE、清 erase 极值、复位 DA 默认）。关闭设备前且固件空闲同步时发送 */
 	public async disconnect(): Promise<void> {
 		await transact(this.transport, Cmd.DISCONNECT, Buffer.alloc(0), 0, Timeout.DISCONNECT);
+	}
+
+	/** ABORT(0x12)：显式中止请求（空闲时幂等回 OK；带外取消由传输层在可中断白名单内自动发送） */
+	public async abort(): Promise<void> {
+		await transact(this.transport, Cmd.ABORT, Buffer.alloc(0), 0, Timeout.ABORT);
 	}
 }

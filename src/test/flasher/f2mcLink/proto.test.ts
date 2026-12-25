@@ -4,7 +4,7 @@ import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { ProgError } from '../../../flasher/f2mcLink/errors';
-import { ALLOW_SEVERE, Cmd, F2mcLinkClient } from '../../../flasher/f2mcLink/proto';
+import { ALLOW_SEVERE, Cmd, F2mcLinkClient, Timeout } from '../../../flasher/f2mcLink/proto';
 import { SimProgrammer, SimState } from '../../../flasher/f2mcLink/sim';
 import { transact, type DapTransport } from '../../../flasher/f2mcLink/vendor';
 
@@ -190,5 +190,26 @@ describe('f2mcLink/vendor+proto', () => {
 		await rejects(client.erase(0x10000), (error: ProgError) => error.kind === 'badParam');
 		await rejects(client.erase(0x1FFBB), (error: ProgError) => error.kind === 'badParam');
 		equal(t.requests.length, 0);
+	});
+
+	it('CR_TRIM_WRITE/SEND_BREAK/ABORT 包装命令帧与超时配置完整', async () => {
+		const t = new ClientScriptTransport(() => Buffer.from([0x80, 0x00]));
+		const client = new F2mcLinkClient(t);
+		await client.crTrimWrite(0xFFBB, 0x5A);
+		await client.crTrimWrite(0xFFBB, 0x5A, true);
+		await client.sendBreak();
+		await client.abort();
+		equal(Timeout.CR_TRIM_WRITE, 2_000);
+		equal(Timeout.SEND_BREAK, 1_000);
+		equal(Timeout.ABORT, 1_000);
+		deepEqual(t.requests.map(f => [...f]), [
+			[0x80, 0x0B, 0x03, 0x00, 0xFF, 0xBB, 0x5A],
+			[0x80, 0x0B, 0x04, 0x00, 0xFF, 0xBB, 0x5A, 0xA5],
+			[0x80, 0x10, 0x00, 0x00],
+			[0x80, 0x12, 0x00, 0x00]
+		]);
+		await rejects(client.crTrimWrite(0x10000, 0), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.crTrimWrite(0xFFBB, 256), (error: ProgError) => error.kind === 'badParam');
+		equal(t.requests.length, 4);
 	});
 });
