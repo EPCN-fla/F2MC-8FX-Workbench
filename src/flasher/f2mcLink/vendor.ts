@@ -1,95 +1,219 @@
-// L1 vendor 命令收发：组帧、响应解析、重试与迟到响应吸收。
-// 移植自 F2MC-8FX-Programmer hmi/crates/f2mc-core/src/vendor.rs。
+// L1 vendor 命令收发：组帧、响应解析、重试白名单与迟到响应吸收。
+// 对齐官方 v0.3.0 hmi/crates/f2mc-core/src/vendor.rs 与 docs/通信协议约定.md §2。
 //
 // 请求: [0x80] [CMD] [LEN_L] [LEN_H] [PAYLOAD(≤56B)]
 // 响应: [0x80] [STATUS] [DATA...]
 
 import { ProgError, StatusCode } from './errors';
 
-/** CMSIS-DAP vendor 命令首字节（DAP_Transfer vendor ID 起点） */
+/** CMSIS-DAP vendor 命令首字节（ARM 预留 0x80~0x9F） */
 export const ID_DAP_VENDOR0 = 0x80;
 /** 单包应用层载荷上限（v1/v2 两通道取最小余量） */
 export const MAX_PAYLOAD = 56;
+
+const CMD_PING = 0x01;
+const CMD_GET_STATE = 0x0E;
+/** 未授权低压确认以外的传输错误涉及擦写结果未知的命令（与官方 vendor.rs 列表一致） */
+const WRITE_UNKNOWN_RESULT_CMDS = new Set([0x04, 0x08, 0x0F, 0x0B]); // ERASE, WRITE_COMMIT, WRITE_SECURE, CR_TRIM_WRITE
+
+const CMD_NAMES: Record<number, string> = {
+	0x01: 'PING',
+	0x02: 'SET_POWER',
+	0x03: 'ENTER_PGM',
+	0x04: 'ERASE',
+	0x05: 'FLASH_INIT',
+	0x06: 'WRITE_BEGIN',
+	0x07: 'WRITE_DATA',
+	0x08: 'WRITE_COMMIT',
+	0x09: 'READ_BEGIN',
+	0x0A: 'READ_DATA',
+	0x0B: 'CR_TRIM_WRITE',
+	0x0C: 'QUIT',
+	0x0D: 'RESET_RUN',
+	0x0E: 'GET_STATE',
+	0x0F: 'WRITE_SECURE',
+	0x10: 'SEND_BREAK',
+	0x11: 'DISCONNECT',
+	0x12: 'ABORT',
+	0x13: 'SET_CHIP',
+	0x14: 'GET_POWER'
+};
+
+/** 对应固件 GET_POWER 的电压分级（测量位置为开关后的 5V_OUT，不是 MCU 引脚） */
+export const PowerGrade = {
+	Off: 0,
+	Normal: 1,
+	Drop: 2,
+	Warning: 3,
+	Severe: 4,
+	UnderVoltage: 5,
+	OverVoltage: 6,
+	AdcError: 7
+} as const;
+export type PowerGrade = (typeof PowerGrade)[keyof typeof PowerGrade];
+
+/** 按 mV 计算电压分级（与固件 pwr_grade / 官方 PowerGrade::from_mv 完全一致；0xFFFF 优先判为 ADC 故障） */
+export function powerGradeFromMv(mv: number): PowerGrade {
+	if (mv === 0xFFFF) {
+		return PowerGrade.AdcError;
+	}
+	if (mv <= 500) {
+		return PowerGrade.Off;
+	}
+	if (mv < 3500) {
+		return PowerGrade.UnderVoltage;
+	}
+	if (mv < 3800) {
+		return PowerGrade.Severe;
+	}
+	if (mv < 4200) {
+		return PowerGrade.Warning;
+	}
+	if (mv < 4500) {
+		return PowerGrade.Drop;
+	}
+	if (mv <= 5500) {
+		return PowerGrade.Normal;
+	}
+	return PowerGrade.OverVoltage;
+}
+
+export function powerGradeLabel(grade: PowerGrade): string {
+	switch (grade) {
+		case PowerGrade.Off:
+			return '已断电';
+		case PowerGrade.Normal:
+			return '正常';
+		case PowerGrade.Drop:
+			return '轻微压降';
+		case PowerGrade.Warning:
+			return '欠压警告';
+		case PowerGrade.Severe:
+			return '严重欠压';
+		case PowerGrade.UnderVoltage:
+			return '低于保护下限';
+		case PowerGrade.OverVoltage:
+			return '过压';
+		case PowerGrade.AdcError:
+			return 'ADC 故障';
+	}
+}
+
+export interface PowerStatus {
+	grade: PowerGrade;
+	mv: number;
+	/** 最近一次擦除末帧等待期间的极值（min–max，mV）；无记录（max=0）时为 undefined */
+	eraseRange?: [number, number];
+}
+
+export function formatPowerStatus(status: PowerStatus): string {
+	const label = powerGradeLabel(status.grade);
+	let text = `5V_OUT: ${label}`;
+	if (status.grade !== PowerGrade.AdcError) {
+		text += ` (${status.mv} mV)`;
+	}
+	if (status.eraseRange) {
+		text += `，最近擦除 ${status.eraseRange[0]}–${status.eraseRange[1]} mV`;
+	}
+	return text;
+}
 
 /** DAP 传输抽象：发送一个请求包（首字节为命令 ID），返回响应包 */
 export interface DapTransport {
 	/** 发送一个 DAP 请求包并等待响应（timeoutMs 毫秒） */
 	dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer>;
-	/** 吸收超时后迟到的响应；无数据返回 undefined。HID 通道实现，模拟器可省略 */
+	/** 吸收超时后迟到的响应；无数据返回 undefined（默认无 drain 视为无残留包，与官方默认实现一致） */
 	drain?(timeoutMs: number): Promise<Buffer | undefined>;
+	/** 本次传输是否已失步/断开，禁止继续向同一会话发送命令或 drain（需重新连接） */
+	requiresReconnect?(): boolean;
 }
 
 /**
  * 发送一条 vendor 命令，返回 STATUS 之后的 DATA。
- * expectLen 为调用方按命令语义期望的 DATA 长度；undefined 时按尾部 0x00 裁剪。
- * 传输层格式错误（首字节≠0x80 / 缺 STATUS / 长度不符）重试一次；
- * 设备状态码错误不重试；超时也不重试——固件可能仍在执行（如 ENTER_PGM 失败
- * 路径最长 ~7 s），先吸收迟到响应再上报，避免错位成下一命令的响应。
+ * 铁律（协议 §2、官方 vendor.rs）：
+ * - 仅 PING、GET_STATE 可在 Transport 错误（不含 Timeout）且迟到响应排干净、通道未失步时重试一次；
+ * - 超时、设备状态码错误、严重欠压、取消一律不自动重发（响应丢失不代表设备没执行）；
+ * - 超时/传输错误后先 drain 吸收迟到响应；drain 报错或连续 3 包仍排空不了则直接返回原错误，不再发请求。
  */
-export async function transact(
-	transport: DapTransport,
-	cmd: number,
-	payload: Buffer,
-	expectLen: number | undefined,
-	timeoutMs: number
-): Promise<Buffer> {
+export async function transact(transport: DapTransport, cmd: number, payload: Buffer, expectLen: number | undefined, timeoutMs: number): Promise<Buffer> {
 	if (payload.length > MAX_PAYLOAD) {
 		throw ProgError.badParam(`vendor payload ${payload.length} > ${MAX_PAYLOAD} bytes`);
 	}
 
-	const request = Buffer.concat([
-		Buffer.from([ID_DAP_VENDOR0, cmd, payload.length & 0xFF, payload.length >> 8]),
-		payload
-	]);
+	const request = Buffer.concat([Buffer.from([ID_DAP_VENDOR0, cmd, payload.length & 0xFF, payload.length >> 8]), payload]);
 
-	let lastError: ProgError | undefined;
-	for (let attempt = 0; attempt < 2; attempt++) {
+	let retried = false;
+	for (;;) {
 		try {
 			return await tryOnce(transport, request, expectLen, timeoutMs);
-		} catch (error) {
-			if (error instanceof ProgError && (error.kind === 'deviceStatus' || error.kind === 'securityLocked' || error.kind === 'cancelled')) {
+		} catch (caught) {
+			const error = caught instanceof ProgError ? caught : ProgError.transport(String(caught), WRITE_UNKNOWN_RESULT_CMDS.has(cmd));
+			if (error.kind !== 'timeout' && error.kind !== 'transport') {
+				// 固件已明确回包（设备状态/安全锁/低压确认/取消），串行队列同步，直接抛出
 				throw error;
 			}
-			if (error instanceof ProgError && error.kind === 'timeout') {
-				await drainLate(transport);
+
+			// Timeout / Transport：先按传输层能力吸收迟到响应；失步通道不能 drain 也不能重发
+			if (transport.requiresReconnect?.()) {
 				throw error;
 			}
-			await drainLate(transport);
-			lastError = error instanceof ProgError ? error : ProgError.transport(String(error));
+			const drained = await drainLate(transport);
+			const mayRetry = !retried && (cmd === CMD_PING || cmd === CMD_GET_STATE) && error.kind === 'transport';
+			if (!drained || !mayRetry) {
+				throw error;
+			}
+			retried = true;
 		}
 	}
-	throw lastError;
 }
 
-/** 吸收超时/错误后可能迟到的响应，防止错位成下一命令的响应 */
-async function drainLate(transport: DapTransport): Promise<void> {
+/**
+ * 吸收超时/传输错误后可能迟到的响应。
+ * 返回 true = 遇到一次空读确认队列已无积压（或无 drain 能力的简单 mock）；false = 报错或连吸 3 包仍不知是否清空。
+ */
+async function drainLate(transport: DapTransport): Promise<boolean> {
 	if (!transport.drain) {
-		return;
+		return true;
 	}
 	for (let i = 0; i < 3; i++) {
 		try {
 			const bytes = await transport.drain(300);
-			if (!bytes) {
-				return;
+			if (!bytes || bytes.length === 0) {
+				return true;
 			}
 		} catch {
-			return;
+			return false;
 		}
 	}
+	return false; // 连续三包后仍不知队列是否清空，不再发请求
 }
 
-async function tryOnce(
-	transport: DapTransport,
-	request: Buffer,
-	expectLen: number | undefined,
-	timeoutMs: number
-): Promise<Buffer> {
-	const response = await transport.dapTransfer(request, timeoutMs);
+async function tryOnce(transport: DapTransport, request: Buffer, expectLen: number | undefined, timeoutMs: number): Promise<Buffer> {
+	const id = request[1];
+	const cmdLabel = CMD_NAMES[id] ?? `VENDOR`;
+	const hexId = id.toString(16).toUpperCase().padStart(2, '0');
+
+	let response: Buffer;
+	try {
+		response = await transport.dapTransfer(request, timeoutMs);
+	} catch (caught) {
+		if (caught instanceof ProgError && caught.kind !== 'transport') {
+			throw caught; // timeout（含 preserveScene）、cancelled 等原样抛出
+		}
+		const reason = caught instanceof Error ? caught.message : String(caught);
+		const baseReason = reason.replace(/^传输错误：/, '');
+		const warning = WRITE_UNKNOWN_RESULT_CMDS.has(id) ? '擦写结果未知，未重发。' : '';
+		throw ProgError.transport(
+			`${cmdLabel} (0x${hexId}): ${warning}${baseReason}`,
+			WRITE_UNKNOWN_RESULT_CMDS.has(id) || (caught instanceof ProgError && caught.preserveScene)
+		);
+	}
+
 	if (response.length < 2) {
-		throw ProgError.transport(`响应过短（${response.length} 字节）`);
+		throw ProgError.transport(`${cmdLabel} (0x${hexId}): 响应过短（${response.length} 字节）`);
 	}
 	if (response[0] !== ID_DAP_VENDOR0) {
-		throw ProgError.transport(`响应首字节 0x${response[0].toString(16).toUpperCase().padStart(2, '0')} ≠ 0x80`);
+		throw ProgError.transport(`${cmdLabel} (0x${hexId}): 响应首字节 0x${response[0].toString(16).toUpperCase().padStart(2, '0')} ≠ 0x80`);
 	}
 
 	const status = response[1];
@@ -99,22 +223,32 @@ async function tryOnce(
 	if (status === StatusCode.ABORTED) {
 		throw ProgError.cancelled();
 	}
+	if (status === StatusCode.PWR_CONFIRM) {
+		// 唯一允许确认后提交的拒绝：必须有落在严重欠压区间（3500–3799 mV）的合法 2B 读数，绝不猜测补零短包
+		if (response.length >= 4) {
+			const mv = response[2] | (response[3] << 8);
+			if (powerGradeFromMv(mv) === PowerGrade.Severe) {
+				throw ProgError.lowVoltage(mv);
+			}
+		}
+		throw ProgError.transport(`${cmdLabel}: 严重欠压响应缺失或电压无效（非 3500–3799 mV）`);
+	}
 	if (status !== StatusCode.OK) {
 		throw ProgError.deviceStatus(status);
 	}
 
-	let data = response.subarray(2);
+	const data = response.subarray(2);
 	if (expectLen !== undefined) {
 		if (data.length < expectLen) {
-			throw ProgError.transport(`响应数据 ${data.length} < 期望 ${expectLen}`);
+			throw ProgError.transport(`${cmdLabel}: 响应数据 ${data.length} < 期望 ${expectLen}`);
 		}
-		data = data.subarray(0, expectLen);
-	} else {
-		let end = data.length;
-		while (end > 0 && data[end - 1] === 0) {
-			end--;
-		}
-		data = data.subarray(0, end);
+		// 真机 HID 报告恒为 64B 补零，故按期望语义长度截取前 N 字节（与官方 expect_len 截断一致）
+		return Buffer.from(data.subarray(0, expectLen));
 	}
-	return Buffer.from(data);
+
+	let end = data.length;
+	while (end > 0 && data[end - 1] === 0) {
+		end--;
+	}
+	return Buffer.from(data.subarray(0, end));
 }
