@@ -108,6 +108,8 @@ export class HidTransport implements DapTransport {
 	/** 本次传输是否已发过 ABORT（幂等：一次传输内只发一次） */
 	private aborted = false;
 	private closed = false;
+	private broken = false;
+	private closePromise: Promise<void> | undefined;
 
 	public constructor(
 		private readonly channel: F2mcLinkChannelInfo,
@@ -131,6 +133,10 @@ export class HidTransport implements DapTransport {
 
 	public setCancel(token: CancelToken): void {
 		this.cancel = token;
+	}
+
+	public requiresReconnect(): boolean {
+		return this.broken || this.closed;
 	}
 
 	public async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
@@ -181,12 +187,36 @@ export class HidTransport implements DapTransport {
 		return data ? Buffer.from(data) : undefined;
 	}
 
-	public close(): void {
+	/** 幂等优雅关闭：先通知 worker 关闭原生 HID 句柄（带超时兜底），再终止 worker 线程 */
+	public close(): Promise<void> {
+		this.closePromise ??= this.closeInternal();
+		return this.closePromise;
+	}
+
+	private async closeInternal(): Promise<void> {
 		if (!this.closed) {
 			this.closed = true;
-			this.post({ id: 0, type: 'close' });
-			void this.worker.terminate();
+			const closeCall = this.call({ type: 'close' }).catch(() => undefined);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					closeCall,
+					new Promise<void>(resolve => {
+						timer = setTimeout(resolve, this.closeTimeoutMs);
+					})
+				]);
+			} finally {
+				if (timer) {
+					clearTimeout(timer);
+				}
+			}
 		}
+		try {
+			await this.worker.terminate();
+		} catch {
+			// 线程已退出时 terminate 抛错忽略
+		}
+		this.failAll(ProgError.transport('传输已关闭'));
 	}
 
 	private call(message: HidWorkerCall): Promise<number[] | undefined> {
@@ -227,6 +257,9 @@ export class HidTransport implements DapTransport {
 	}
 
 	private failAll(error: Error): void {
+		if (!this.closed) {
+			this.broken = true;
+		}
 		const pending = [...this.calls.values()];
 		this.calls.clear();
 		for (const call of pending) {

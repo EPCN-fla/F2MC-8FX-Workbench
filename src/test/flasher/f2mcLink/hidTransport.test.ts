@@ -202,4 +202,42 @@ describe('f2mcLink/hidTransport', () => {
 		equal(fake.posted.filter(m => m.type === 'abort').length, 0, '擦除期间不得向编程器发 ABORT(0x12)');
 		await transport.close();
 	});
+
+	it('设备读错误（拔出）立即拒绝挂起请求并标记 requiresReconnect=true', async () => {
+		const fake = new FakeWorker();
+		fake.onTransfer = () => undefined; // 不主动回包
+		const transport = new HidTransport(CHANNEL, () => fake as unknown as HidWorkerHandle, { cancelTickMs: 10, closeTimeoutMs: 100 });
+		const client = new F2mcLinkClient(transport);
+		equal(transport.requiresReconnect(), false);
+
+		setTimeout(() => {
+			(fake as unknown as { emit: (e: string, m: unknown) => void }).emit('message', { id: 0, type: 'deviceError', message: 'device unplugged' });
+		}, 20);
+
+		const start = Date.now();
+		await rejects(client.ping(), (error: ProgError) => error.kind === 'transport' && error.message.includes('device unplugged'));
+		equal(Date.now() - start < 500, true, '设备错误应立即失败而不是等满超时');
+		equal(transport.requiresReconnect(), true);
+		await transport.close();
+	});
+
+	it('close() 先请求 worker 关闭原生 HID 句柄再 terminate，且并发/重复调用幂等', async () => {
+		const fake = new FakeWorker();
+		fake.onTransfer = request => {
+			if (request[1] === Cmd.GET_STATE) {
+				fake.emitFrame([0x80, 0x00, 0, 0]);
+			}
+		};
+		const transport = new HidTransport(CHANNEL, () => fake as unknown as HidWorkerHandle, { cancelTickMs: 10, closeTimeoutMs: 200 });
+		const client = new F2mcLinkClient(transport);
+		await client.getState(); // 确认 open 握手已完成
+
+		await Promise.all([transport.close(), transport.close()]);
+		const closeIdx = fake.events.indexOf('post:close');
+		const termIdx = fake.events.indexOf('terminate');
+		equal(closeIdx >= 0, true, '必须向 worker 发送 close 请求');
+		equal(termIdx > closeIdx, true, 'terminate 必须发生在 close 消息投递之后');
+		equal(fake.terminateCalls, 1, '重复 close 不得重复 terminate');
+		equal(transport.requiresReconnect(), true);
+	});
 });
