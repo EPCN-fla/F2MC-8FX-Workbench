@@ -82,13 +82,17 @@ export class F2mcLinkClient {
 	public constructor(private readonly transport: DapTransport) {
 	}
 
-	/** PING(0x01)：连接握手。返回设备标识字符串（应为 "F2MC-LINK"） */
+	/** PING(0x01)：连接握手。校验标识必须为 "F2MC-LINK" 并缓存版本 */
 	public async ping(): Promise<string> {
-		// 响应固定 12 B："F2MC-LINK"(9B) + FW版本(3B)
-		// 不能用尾零裁剪：版本号如 [1,0,0] 的尾零会被误裁导致版本解析失败
+		// 响应固定 12 B："F2MC-LINK"(9B) + FW版本(3B)；不能用尾零裁剪（如 [1,0,0] 尾零会被误裁）
+		this.fwVersion = undefined;
 		const data = await transact(this.transport, Cmd.PING, Buffer.alloc(0), 12, Timeout.PING);
+		const id = data.subarray(0, 9).toString('latin1');
+		if (id !== 'F2MC-LINK') {
+			throw ProgError.transport('编程器标识不匹配（PING 返回非 F2MC-LINK），请选择 F2MC-LINK 通道。');
+		}
 		this.fwVersion = [data[9], data[10], data[11]];
-		return data.subarray(0, 9).toString('latin1');
+		return id;
 	}
 
 	/** 固件版本是否 >= v0.3.0（支持 GET_POWER、分级电压查询与断电确认重试；旧固件对 0x14 回 BAD_PARAM 而非 UNSUPPORTED） */

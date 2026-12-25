@@ -268,4 +268,19 @@ describe('f2mcLink/vendor+proto', () => {
 			equal(t.requests.length, 1, 'GET_POWER 非法响应不得重发');
 		}
 	});
+
+	it('PING 校验设备标识不匹配并清空 fwVersion（防误判非 F2MC-LINK 的 CMSIS-DAP）', async () => {
+		let good = true;
+		const t = new ClientScriptTransport(() => good
+			? Buffer.concat([Buffer.from([0x80, 0x00]), Buffer.from('F2MC-LINK', 'latin1'), Buffer.from([0, 3, 0])])
+			: Buffer.concat([Buffer.from([0x80, 0x00]), Buffer.from('DAPLINK-X', 'latin1'), Buffer.from([0, 3, 0])]));
+		const client = new F2mcLinkClient(t);
+		await client.ping();
+		deepEqual(client.fwVersion, [0, 3, 0]);
+		equal(client.supportsPowerStatus(), true);
+		good = false;
+		await rejects(client.ping(), (error: ProgError) => error.kind === 'transport' && error.message.includes('F2MC-LINK'));
+		equal(client.fwVersion, undefined);
+		equal(client.supportsPowerStatus(), false);
+	});
 });
