@@ -180,4 +180,15 @@ describe('f2mcLink/vendor+proto', () => {
 		deepEqual([...commitFrames[0]], [0x80, 0x08, 0x00, 0x00]);
 		deepEqual([...commitFrames[1]], [0x80, 0x08, 0x01, 0x00, 0xA5]);
 	});
+
+	it('客户端本地拦截地址折返与跨 0x10000 块（不发任何帧到总线）', async () => {
+		const t = new ClientScriptTransport(() => Buffer.from([0x80, 0x00]));
+		const client = new F2mcLinkClient(t);
+		await rejects(client.writeBlock(0x10000, Buffer.from([1])), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.writeBlock(0xFF00, Buffer.alloc(512, 1)), (error: ProgError) => error.kind === 'badParam'); // 0xFF00+512 = 0x10100
+		await rejects(client.readBlock(0xFFF0, 32), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.erase(0x10000), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.erase(0x1FFBB), (error: ProgError) => error.kind === 'badParam');
+		equal(t.requests.length, 0);
+	});
 });

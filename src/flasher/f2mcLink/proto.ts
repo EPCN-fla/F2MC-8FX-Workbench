@@ -61,6 +61,12 @@ export const WRITE_BLOCK_MAX = 512;
 /** 单块读上限（READ_BEGIN/DATA 一个事务的总数据量） */
 export const READ_BLOCK_MAX = 1024;
 
+function validateU16(name: string, value: number): void {
+	if (!Number.isInteger(value) || value < 0 || value > 0xFFFF) {
+		throw ProgError.badParam(`${name} ${value} 超出 16 位整数范围 0..=0xFFFF`);
+	}
+}
+
 /** F2MC-8FX 编程器 L1 客户端（泛型于传输层，真机/模拟器可互换） */
 export class F2mcLinkClient {
 	/** 固件版本（PING 后填充） */
@@ -99,9 +105,8 @@ export class F2mcLinkClient {
 
 	/** 带单次严重欠压授权的 ERASE：allow=true 时载荷末尾附加唯一一个 0xA5 */
 	public async eraseWithPermission(addr: number, allow: boolean): Promise<void> {
-		const payload = allow
-			? Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, ALLOW_SEVERE])
-			: Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF]);
+		validateU16('擦除地址', addr);
+		const payload = allow ? Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, ALLOW_SEVERE]) : Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF]);
 		await transact(this.transport, Cmd.ERASE, payload, 0, Timeout.ERASE);
 	}
 
@@ -124,8 +129,12 @@ export class F2mcLinkClient {
 	 * 在此之后检查用户取消最安全（取消后不再 commit 即不会触达目标）。
 	 */
 	public async stageWrite(addr: number, data: Buffer): Promise<void> {
+		validateU16('写入起始地址', addr);
 		if (data.length === 0 || data.length > WRITE_BLOCK_MAX) {
 			throw ProgError.badParam(`stageWrite 长度 ${data.length} 超出 1..=${WRITE_BLOCK_MAX}`);
+		}
+		if (addr + data.length > 0x10000) {
+			throw ProgError.badParam(`写入块末地址超出 0xFFFF（起始 0x${addr.toString(16)}，长度 ${data.length}）`);
 		}
 		const begin = Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, (data.length >> 8) & 0xFF, data.length & 0xFF]);
 		await transact(this.transport, Cmd.WRITE_BEGIN, begin, 0, Timeout.WRITE_BEGIN);
@@ -148,8 +157,12 @@ export class F2mcLinkClient {
 
 	/** 大块读（≤1024B，仅 RW_MODE）：READ_BEGIN → READ_DATA×N（固件在 BEGIN 时已完成 L2 读） */
 	public async readBlock(addr: number, len: number): Promise<Buffer> {
+		validateU16('读取起始地址', addr);
 		if (len === 0 || len > READ_BLOCK_MAX) {
 			throw ProgError.badParam(`readBlock 长度 ${len} 超出 1..=${READ_BLOCK_MAX}`);
+		}
+		if (addr + len > 0x10000) {
+			throw ProgError.badParam(`读取块末地址超出 0xFFFF（起始 0x${addr.toString(16)}，长度 ${len}）`);
 		}
 		const begin = Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, (len >> 8) & 0xFF, len & 0xFF]);
 		await transact(this.transport, Cmd.READ_BEGIN, begin, 0, Timeout.READ_BEGIN);
