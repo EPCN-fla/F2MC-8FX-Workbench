@@ -1,10 +1,9 @@
-// CMSIS-DAP v1（HID）传输层（扩展宿主侧）：枚举/打开编程器，DAP 包收发，取消令牌 → 带外 ABORT(0x12)。
-// 移植自 F2MC-8FX-Programmer hmi/crates/f2mc-core/src/transport.rs 的 HidTransport。
-// 固件同时暴露 v2（Bulk）接口，本实现固定走 v1 HID（全平台免驱，Win7 兼容）；
-// 应用层协议两通道一致（单包载荷 ≤56B）。
-//
-// 全部 node-hid 同步原生调用在 hidWorker.ts 工作线程中执行（枚举/打开/读/写），
-// 本模块只做消息收发与取消轮询，不阻塞扩展宿主事件循环。
+// CMSIS-DAP v1（HID）传输层（扩展宿主侧）：枚举/打开编程器，DAP 包收发，可中断命令的取消令牌 → 带外 ABORT(0x12)。
+// 对齐官方 v0.3.0 hmi/crates/f2mc-core/src/transport.rs 的 HidTransport 与取消/收口规则：
+// - 仅 ENTER_PGM / RESET_RUN / SET_POWER 允许在传输期间注入 ABORT；物理擦除、FLASH_INIT、读写等绝不注入 ABORT；
+// - 发过 ABORT 后收到任何首包都走 finishAbort（drain 300ms 吸收第二包后统一抛 cancelled），绝不把 ABORT 的 OK 当原命令成功；
+// - 设备错误/线程意外退出后置 broken，requiresReconnect() 为 true，禁止在同一会话上继续收发。
+// 全部 node-hid 同步原生调用在 hidWorker.ts 工作线程中执行，本模块只做消息收发与取消轮询，不阻塞扩展宿主事件循环。
 
 import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -20,6 +19,18 @@ const CANCEL_TICK_MS = 100;
 const HID_PACKET_SIZE = 64;
 /** 工作线程兜底超时（正常由工作线程侧 deadline 收尾，此为线程异常时的保险） */
 const WORKER_GUARD_MS = 10_000;
+/** close 请求等待工作线程关闭原生句柄的最长等待时间 */
+const CLOSE_TIMEOUT_MS = 500;
+/** ABORT 后吸收第二包响应的等待窗口（与官方 finish_abort 的 300ms 一致） */
+const ABORT_DRAIN_MS = 300;
+
+/** 允许注入带外 ABORT 的命令：ENTER_PGM(0x03)、SET_POWER(0x02)、RESET_RUN(0x0D)（对齐官方 interruptible） */
+export function isInterruptibleDapRequest(request: Buffer): boolean {
+	if (request.length < 2 || request[0] !== 0x80) {
+		return false;
+	}
+	return request[1] === 0x03 || request[1] === 0x02 || request[1] === 0x0D;
+}
 
 export interface F2mcLinkChannelInfo {
 	/** hidapi 设备路径（打开用） */
@@ -33,7 +44,15 @@ export interface F2mcLinkChannelInfo {
 	productId: number;
 }
 
-/** 枚举所有 CMSIS-DAP v1 HID 通道（产品/厂商名字符串含 "CMSIS-DAP"） */
+/** 用于测试注入的最小 Worker 句柄结构（与 node:worker_threads.Worker 对应方法兼容） */
+export type HidWorkerHandle = Pick<Worker, 'postMessage' | 'on' | 'terminate'>;
+
+export interface HidTransportOptions {
+	cancelTickMs?: number;
+	closeTimeoutMs?: number;
+}
+
+/** 枚举所有 CMSIS-DAP v1 HID 候选通道（由上层逐通道 PING 确认是否为 F2MC-LINK） */
 export async function enumerateHidChannels(): Promise<F2mcLinkChannelInfo[]> {
 	const worker = spawnWorker();
 	try {
@@ -76,23 +95,31 @@ interface PendingCall {
 	reject: (error: Error) => void;
 }
 
-/** CMSIS-DAP v1 HID 传输：工作线程收发 + 宿主侧取消轮询，取消时带外发 ABORT(0x12) */
+/** CMSIS-DAP v1 HID 传输：工作线程收发 + 宿主侧白名单取消轮询 + ABORT 双响应收口 */
 export class HidTransport implements DapTransport {
-	private readonly worker: Worker;
+	private readonly worker: HidWorkerHandle;
 	private readonly calls = new Map<number, PendingCall>();
 	private nextId = 1;
 	/** 打开握手（首条命令前必须完成） */
 	private readonly ready: Promise<void>;
+	private readonly cancelTickMs: number;
+	private readonly closeTimeoutMs: number;
 	private cancel: CancelToken | undefined;
 	/** 本次传输是否已发过 ABORT（幂等：一次传输内只发一次） */
 	private aborted = false;
 	private closed = false;
 
-	public constructor(private readonly channel: F2mcLinkChannelInfo) {
-		this.worker = spawnWorker();
+	public constructor(
+		private readonly channel: F2mcLinkChannelInfo,
+		workerFactory?: () => HidWorkerHandle,
+		options?: HidTransportOptions
+	) {
+		this.worker = workerFactory ? workerFactory() : spawnWorker();
+		this.cancelTickMs = options?.cancelTickMs ?? CANCEL_TICK_MS;
+		this.closeTimeoutMs = options?.closeTimeoutMs ?? CLOSE_TIMEOUT_MS;
 		this.worker.on('message', (message: HidWorkerResponse) => this.onMessage(message));
-		this.worker.on('error', error => this.failAll(ProgError.transport(error.message)));
-		this.worker.on('exit', code => {
+		this.worker.on('error', (error: Error) => this.failAll(ProgError.transport(error.message)));
+		this.worker.on('exit', (code: number) => {
 			if (!this.closed) {
 				this.failAll(ProgError.transport(`HID 工作线程意外退出（code ${code}）`));
 			}
@@ -108,18 +135,28 @@ export class HidTransport implements DapTransport {
 
 	public async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
 		if (request.length > HID_PACKET_SIZE) {
-			throw new Error(`DAP v1 请求包 ${request.length} > ${HID_PACKET_SIZE} 字节`);
+			throw ProgError.badParam(`DAP v1 请求包 ${request.length} > ${HID_PACKET_SIZE} 字节`);
 		}
 		await this.ready;
 		this.aborted = false;
-		const cancelTimer = setInterval(() => {
-			if (!this.aborted && this.cancel?.cancelled) {
+		const checkAbort = (): void => {
+			if (!this.aborted && this.cancel?.cancelled && isInterruptibleDapRequest(request)) {
 				this.aborted = true;
-				this.post({ id: 0, type: 'abort' });
+				try {
+					this.post({ id: 0, type: 'abort' });
+				} catch {
+					// 工作线程已退出时不再重复投递，交由 call/close 路径收尾
+				}
 			}
-		}, CANCEL_TICK_MS);
+		};
+		const cancelTimer = setInterval(checkAbort, this.cancelTickMs);
 		try {
 			const data = await this.call({ type: 'transfer', request: [...request], timeoutMs });
+			if (this.aborted) {
+				// 官方 finish_abort：发过 ABORT 后固件会分别回“原命令响应”和“ABORT 的 OK”，
+				// 收到首包（无论 OK 还是 ABORTED）后必须再吸收一包，并统一返回 Cancelled。
+				await this.finishAbort();
+			}
 			if (!data) {
 				throw ProgError.timeout();
 			}
@@ -127,6 +164,15 @@ export class HidTransport implements DapTransport {
 		} finally {
 			clearInterval(cancelTimer);
 		}
+	}
+
+	private async finishAbort(): Promise<never> {
+		try {
+			await this.drain(ABORT_DRAIN_MS);
+		} catch {
+			// 吸收失败（如设备已拔出）仍按取消返回；通道已 broken 由 requiresReconnect 保证不再复用
+		}
+		throw ProgError.cancelled();
 	}
 
 	public async drain(timeoutMs: number): Promise<Buffer | undefined> {
@@ -147,25 +193,22 @@ export class HidTransport implements DapTransport {
 		return new Promise<number[] | undefined>((resolve, reject) => {
 			const id = this.nextId++;
 			this.calls.set(id, { resolve, reject });
-			this.post({ ...message, id });
+			try {
+				this.post({ ...message, id });
+			} catch (error) {
+				this.calls.delete(id);
+				reject(error instanceof Error ? error : new Error(String(error)));
+			}
 		});
 	}
 
 	private post(message: HidWorkerRequest): void {
-		try {
-			this.worker.postMessage(message);
-		} catch (error) {
-			if ('id' in message && message.id !== 0) {
-				const pending = this.calls.get(message.id);
-				this.calls.delete(message.id);
-				pending?.reject(error instanceof Error ? error : new Error(String(error)));
-			}
-		}
+		this.worker.postMessage(message);
 	}
 
 	private onMessage(message: HidWorkerResponse): void {
 		if (message.type === 'deviceError') {
-			// 设备读线程错误（如拔出）：立即拒绝所有挂起操作，不等超时
+			// 设备读线程错误（如拔出）：立即拒绝所有挂起操作，不等超时，并锁定会话需重连
 			this.failAll(ProgError.transport(`HID 设备错误：${message.message}`));
 			return;
 		}
