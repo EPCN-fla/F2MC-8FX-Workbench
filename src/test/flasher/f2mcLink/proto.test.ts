@@ -283,4 +283,21 @@ describe('f2mcLink/vendor+proto', () => {
 		equal(client.fwVersion, undefined);
 		equal(client.supportsPowerStatus(), false);
 	});
+
+	it('setChip 转大写下发、设置 MB95F63* trimMask=0x1F、拦截禁烧系列与 FRAM 且不发帧', async () => {
+		const sim = new SimProgrammer();
+		const client = new F2mcLinkClient(sim);
+		await client.setChip('mb95f636h');
+		equal(sim.chipName, 'MB95F636H');
+		equal(client.trimMask, 0x1F);
+		await client.setChip('MB95F698K');
+		equal(client.trimMask, 0xFF);
+
+		const countBefore = sim.frameLog.length;
+		for (const bad of ['MB95F314E', 'MB95F352L', 'MB95F202H', 'MB95F21', 'MB95R203']) {
+			await rejects(client.setChip(bad), (error: ProgError) => error.kind === 'badParam');
+		}
+		await rejects(client.setChip(''), (error: ProgError) => error.kind === 'badParam');
+		equal(sim.frameLog.length, countBefore);
+	});
 });

@@ -4,6 +4,7 @@
 // 帧格式：请求 [0x80][CMD][LEN_L][LEN_H][PAYLOAD≤56B]，响应 [0x80][STATUS][DATA]。
 // 状态机：IDLE →(ENTER_PGM)→ SYNCED →(ERASE)→ ERASED →(FLASH_INIT)→ RW_MODE。
 
+import { interfaceErrorForName } from './chipdef';
 import { ProgError } from './errors';
 import { MAX_PAYLOAD, powerGradeFromMv, PowerGrade, transact, type DapTransport, type PowerStatus } from './vendor';
 
@@ -78,6 +79,8 @@ function validateU16(name: string, value: number): void {
 export class F2mcLinkClient {
 	/** 固件版本（PING 后填充） */
 	public fwVersion: [number, number, number] | undefined;
+	/** CR 校准寄存器有效位掩码（MB95F63* 高三位读出恒零 → 0x1F，其余 0xFF），由 setChip 设置 */
+	public trimMask = 0xFF;
 
 	public constructor(private readonly transport: DapTransport) {
 	}
@@ -152,13 +155,23 @@ export class F2mcLinkClient {
 		await transact(this.transport, Cmd.FLASH_INIT, Buffer.from([xx, yy]), 0, Timeout.FLASH_INIT);
 	}
 
-	/** SET_CHIP(0x13)：下发 MCU 型号，供固件选择与目标匹配的内嵌 DA */
+	/**
+	 * SET_CHIP(0x13)：下发大写型号名供固件匹配内嵌 DA，同时按系列设置本客户端 CR 比对掩码与接口禁区检查。
+	 * DISCONNECT 后固件匹配结果复位默认（客户端若继续复用需重新下发）。
+	 */
 	public async setChip(chipName: string): Promise<void> {
-		const payload = Buffer.from(chipName, 'ascii');
-		if (payload.length === 0 || payload.length > 24) {
-			throw ProgError.badParam(`芯片型号长度 ${payload.length} 超出 1..=24`);
+		const name = chipName.trim().toUpperCase();
+		const payload = Buffer.from(name, 'ascii');
+		if (!/^[\x21-\x7E]+$/.test(name) || payload.length === 0 || payload.length > 24) {
+			throw ProgError.badParam(`芯片型号格式或长度非法：${chipName}（须为 1..=24 字符可见 ASCII 型号名）`);
+		}
+		const reason = interfaceErrorForName(name);
+		if (reason) {
+			throw ProgError.badParam(`${name}: ${reason}`);
 		}
 		await transact(this.transport, Cmd.SET_CHIP, payload, 0, Timeout.SET_CHIP);
+		// 630H 硬件手册 §27.3：高三位未定义，寄存器读出恒零
+		this.trimMask = name.startsWith('MB95F63') ? 0x1F : 0xFF;
 	}
 
 	/**
