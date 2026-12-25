@@ -10,7 +10,7 @@ import { parseHexImage } from '../../../flasher/f2mcLink/hexfile';
 import { F2mcLinkClient } from '../../../flasher/f2mcLink/proto';
 import { SimProgrammer, SimState } from '../../../flasher/f2mcLink/sim';
 
-const CHIP: ChipDef = { name: 'MB95F636H', upperLow: 0x8000, flashBytes: 36 * 1024, fram: false };
+const CHIP: ChipDef = { name: 'MB95F636H', ranges: [[0x1000, 0x1FFF], [0x8000, 0xFFFF]], upperLow: 0x8000, flashBytes: 36 * 1024, fram: false };
 const DEFAULT_OPTIONS = { writeSecure: false, resetAfter: true };
 
 function makeHex(data: Array<[number, number[]]>): string {
