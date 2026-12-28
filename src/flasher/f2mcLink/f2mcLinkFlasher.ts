@@ -3,6 +3,7 @@
 // 固定受控 5V 输出（USB 预算 500mA），仅支持允许 5V 的 New8FX 串行编程目标，禁止外部供电并联与 I/O 回灌。
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import * as vscode from 'vscode';
@@ -11,10 +12,11 @@ import type { BuildLayout } from '../../build/buildRunner';
 import { getProgrammerSettings } from '../../common/programmerSettings';
 import { type ChipDef, findChipByName, interfaceError, parseChipsCsv, rangesDesc } from './chipdef';
 import { ProgError } from './errors';
-import { eraseChip, type CancelToken, type FlowEvent, type FlowReport, program, STAGE_LABELS } from './flow';
+import { eraseChip, type CancelToken, type FlowEvent, type FlowReport, program, readFlash, recover, STAGE_LABELS, verifyOnly } from './flow';
 import { hexFormatLabel, type HexImage, needsMappingDropConfirmation, parseHexImage, totalBytes } from './hexfile';
 import { describeChannel, enumerateHidChannels, HidTransport, type F2mcLinkChannelInfo } from './hidTransport';
 import { F2mcLinkClient, formatPowerStatus } from './proto';
+import { defaultReadoutFileName, listReadoutExportOptions, type Readout } from './readout';
 
 // 支持 Intel HEX 与 S-record 常见扩展名（内容仍由 parseHexImage 嗅探确认）；.mot 与官方一致支持
 const IMAGE_EXTENSIONS = ['.mhx', '.s19', '.mot', '.hex', '.ihx', '.ehx'];
@@ -456,5 +458,218 @@ export async function runF2mcLinkErase(outputChannel: vscode.OutputChannel, cpuN
 	if (outcome.completed) {
 		log('整片擦除完成（出厂 CR 校准已按流程保护/检查）');
 		void vscode.window.showInformationMessage('擦除成功：目标芯片用户程序已整片清除（出厂 CR 校准已保护/检查）。');
+	}
+}
+
+/** 解析用于仅校验的镜像路径：优先工程编译产物，不存在/无工程时弹窗让用户选 hex/mhx/s19/mot 文件 */
+async function resolveVerifyImagePath(layout: BuildLayout | undefined): Promise<string | undefined> {
+	const candidate = layout?.convertedModulePath;
+	if (candidate && IMAGE_EXTENSIONS.includes(path.extname(candidate).toLowerCase()) && fs.existsSync(candidate)) {
+		return candidate;
+	}
+	const picked = await vscode.window.showOpenDialog({
+		canSelectFiles: true,
+		canSelectFolders: false,
+		canSelectMany: false,
+		title: '选择用于仅校验的镜像文件（只读比对，不会擦除目标）',
+		filters: {
+			'Intel HEX / S-record': ['mhx', 's19', 'mot', 'hex', 'ihx', 'ehx'],
+			'All Files': ['*']
+		}
+	});
+	return picked?.[0]?.fsPath;
+}
+
+/** 仅校验（不擦除，目标加锁遇锁即停绝不整擦解锁） */
+export async function runF2mcLinkVerify(layout: BuildLayout | undefined, outputChannel: vscode.OutputChannel, extensionPath: string): Promise<void> {
+	const log = makeLog(outputChannel, 'verify');
+	const chipTable = await loadChipTableOrNotify(extensionPath);
+	if (!chipTable) {
+		return;
+	}
+	const chip = await resolveChipForOperation(chipTable, layout?.project.cpuName, '仅校验', true);
+	if (!chip) {
+		return;
+	}
+	const imagePath = await resolveVerifyImagePath(layout);
+	if (!imagePath) {
+		return;
+	}
+
+	let image: HexImage;
+	try {
+		image = parseHexImage((await fs.promises.readFile(imagePath)).toString('latin1'), chip);
+	} catch (error) {
+		reportSessionError(error, '镜像解析失败', log);
+		return;
+	}
+	log(`仅校验镜像: ${imagePath}（${hexFormatLabel(image.format)}，${totalBytes(image)} 字节）`);
+	for (const warning of image.warnings) {
+		log(`警告: ${warning}`);
+	}
+	const dropped = image.droppedOutOfRange ?? 0;
+
+	const outcome = await runFlasherSession<number>({
+		title: 'F2MC-LINK 仅校验',
+		failurePrefix: '仅校验失败',
+		log,
+		body: async ctx => {
+			await ctx.client.setChip(chip.name);
+			return verifyOnly(ctx.client, image, ctx.onEvent, ctx.cancel);
+		}
+	});
+
+	if (outcome.completed) {
+		const note = dropped > 0 ? `（注意：另有 ${dropped} 字节超映射未纳入比对）` : '';
+		log(`仅校验通过：比对 ${outcome.value} 字节，未执行擦除${note}`);
+		void vscode.window.showInformationMessage(`仅校验通过（未擦除）：${path.basename(imagePath)} 比对 ${outcome.value} 字节一致${note}。`);
+	}
+}
+
+/** 按所选型号 RC 物理区间读取并导出备份（Full/Compact × HEX/MHX + Full BIN；先内存编码再保存，绝不因空数据覆盖文件） */
+export async function runF2mcLinkReadout(cpuName: string | undefined, outputChannel: vscode.OutputChannel, extensionPath: string): Promise<void> {
+	const log = makeLog(outputChannel, 'readout');
+	const chipTable = await loadChipTableOrNotify(extensionPath);
+	if (!chipTable) {
+		return;
+	}
+	const chip = await resolveChipForOperation(chipTable, cpuName, '读取备份', true);
+	if (!chip) {
+		return;
+	}
+	const opts = listReadoutExportOptions();
+	const pickedFormat = await vscode.window.showQuickPick(
+		opts.map(o => ({
+			label: o.label,
+			detail: o.detail,
+			option: o
+		})),
+		{
+			title: `选择 ${chip.name} 读回导出格式（只读不擦除；目标加锁将停止）`
+		}
+	);
+	if (!pickedFormat) {
+		return;
+	}
+	const option = pickedFormat.option;
+
+	const outcome = await runFlasherSession<Readout>({
+		title: 'F2MC-LINK 读取备份',
+		failurePrefix: '读取失败',
+		log,
+		body: async ctx => {
+			await ctx.client.setChip(chip.name);
+			return readFlash(ctx.client, chip, ctx.onEvent, ctx.cancel);
+		}
+	});
+	if (!outcome.completed) {
+		return;
+	}
+	const readout = outcome.value;
+	log(`读取完成：共 ${readout.totalBytes()} 字节，${readout.segments.length} 段`);
+
+	// 关键安全顺序：先在内存编码成功（Compact 全空或 Compact BIN 会在此抛错），再弹保存框写盘——绝不创建/覆盖出无效空文件
+	let encoded: Buffer;
+	try {
+		encoded = readout.encode(option.mode, option.format);
+	} catch (error) {
+		reportSessionError(error, '未保存导出文件', log);
+		return;
+	}
+
+	const defaultName = defaultReadoutFileName(chip.name, option);
+	const defaultDir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
+	const uri = await vscode.window.showSaveDialog({
+		title: '保存 F2MC-LINK 读回文件',
+		defaultUri: vscode.Uri.file(path.join(defaultDir, defaultName)),
+		filters: {
+			[option.ext.toUpperCase()]: [option.ext]
+		}
+	});
+	if (!uri) {
+		log('用户取消保存，未写入任何文件');
+		return;
+	}
+	try {
+		await fs.promises.writeFile(uri.fsPath, encoded);
+		log(`已保存读回文件: ${uri.fsPath}（${encoded.length} 字节；注意重新烧录 HEX/MHX 时仍按导入规则保护 NVR/安全位）`);
+		void vscode.window.showInformationMessage(`已保存读回文件：${path.basename(uri.fsPath)}（${readout.totalBytes()} 字节，未擦除目标）。`);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		log(`写入文件失败: ${message}`);
+		void vscode.window.showErrorMessage(`写入读回文件失败：${message}`);
+	}
+}
+
+/** 破坏性链路恢复（recover）：强确认后单次整擦 + 校准恢复 + 独立冷启动复验 */
+export async function runF2mcLinkRecover(cpuName: string | undefined, outputChannel: vscode.OutputChannel, extensionPath: string): Promise<void> {
+	const confirm = '确认执行破坏性恢复（整片擦除）';
+	const picked = await vscode.window.showWarningMessage(
+		'警告：F2MC-LINK 恢复（recover）是破坏性操作！会整片擦除一次清空全部用户程序并解除安全锁，恢复/检查 CR 校准后做独立冷启动复验。它不会恢复用户程序，也无法越过完全无法握手的硬件故障。请勿用于普通连接检查。',
+		{ modal: true },
+		confirm,
+		'取消'
+	);
+	if (picked !== confirm) {
+		return;
+	}
+
+	const log = makeLog(outputChannel, 'recover');
+	const resolvedExtPath = extensionPath ?? vscode.extensions.getExtension('Fla1337.f2mc-8fx-workbench')?.extensionPath ?? '';
+	if (!resolvedExtPath) {
+		void vscode.window.showErrorMessage('无法定位插件安装目录。');
+		return;
+	}
+	const chipTable = await loadChipTableOrNotify(resolvedExtPath);
+	if (!chipTable) {
+		return;
+	}
+	const chip = await resolveChipForOperation(chipTable, cpuName, '链路恢复（recover）', true);
+	if (!chip) {
+		return;
+	}
+	log(`恢复目标型号: ${chip.name}（破坏性：整片擦除用户程序）`);
+
+	const outcome = await runFlasherSession<FlowReport>({
+		title: 'F2MC-LINK 链路恢复',
+		failurePrefix: '恢复失败',
+		log,
+		body: async ctx => {
+			await ctx.client.setChip(chip.name);
+			return recover(ctx.client, ctx.onEvent, ctx.cancel, ctx.confirmLowVoltage);
+		}
+	});
+	if (outcome.completed) {
+		const report = outcome.value;
+		log(`恢复复验通过：校准恢复 ${report.crTrimFixed} 字节，用时 ${report.elapsedSecs.toFixed(1)} s`);
+		void vscode.window.showInformationMessage('恢复链路复验通过：冷启动握手、DA 初始化与 CR 校准读回正常。芯片用户程序已被清除，请重新烧录确认过的镜像。');
+	}
+}
+
+/** 查询 5V_OUT 实时电压分级与最近擦除极值（只读 GET_POWER，不切换电源、不擦写目标；需固件 >=v0.3.0） */
+export async function runF2mcLinkPowerStatus(outputChannel: vscode.OutputChannel): Promise<void> {
+	const log = makeLog(outputChannel, 'power');
+	const outcome = await runFlasherSession<{ supported: boolean; text: string }>({
+		title: 'F2MC-LINK 查询目标电压',
+		failurePrefix: '电压查询失败',
+		log,
+		body: async ctx => {
+			await ctx.client.ping();
+			const ver = ctx.client.fwVersion?.join('.') ?? '?';
+			if (!ctx.client.supportsPowerStatus()) {
+				return { supported: false, text: `当前固件 v${ver} 不支持 GET_POWER（需固件 v0.3.0 及以上）` };
+			}
+			const p = await ctx.client.getPower();
+			const text = `固件 v${ver} | ${formatPowerStatus(p)}`;
+			log(text);
+			return { supported: true, text };
+		}
+	});
+	if (outcome.completed) {
+		if (outcome.value.supported) {
+			void vscode.window.showInformationMessage(`F2MC-LINK 5V_OUT：${outcome.value.text}`);
+		} else {
+			void vscode.window.showInformationMessage(outcome.value.text);
+		}
 	}
 }

@@ -129,6 +129,26 @@
         "command": "f2mc_workbench.project.removeNode",
         "title": "%f2mc_workbench.project.removeNode%",
         "icon": "$(trash)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.verify",
+        "title": "%f2mc_workbench.flasher.verify%",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.readout",
+        "title": "%f2mc_workbench.flasher.readout%",
+        "icon": "$(save)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.recover",
+        "title": "%f2mc_workbench.flasher.recover%",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.powerStatus",
+        "title": "%f2mc_workbench.flasher.powerStatus%",
+        "icon": "$(plug)"
       }
     ],
     "configuration": {
@@ -211,6 +231,22 @@
         {
           "command": "f2mc_workbench.project.removeNode",
           "when": "false"
+        },
+        {
+          "command": "f2mc_workbench.flasher.verify",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
+        },
+        {
+          "command": "f2mc_workbench.flasher.readout",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
+        },
+        {
+          "command": "f2mc_workbench.flasher.recover",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
+        },
+        {
+          "command": "f2mc_workbench.flasher.powerStatus",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
         }
       ],
       "editor/title": [

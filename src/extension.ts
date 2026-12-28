@@ -4,8 +4,8 @@ import * as vscode from 'vscode';
 import { SerialPort } from 'serialport';
 
 import { BuilderOptionsWebview } from './build/builderOptionsWebview';
-import { runProjectTask } from './build/buildRunner';
-import { runFlashErase } from './flasher/flasherService';
+import { createBuildLayout, runProjectTask } from './build/buildRunner';
+import { runFlashErase, runFlashPowerStatus, runFlashReadout, runFlashRecover, runFlashVerify } from './flasher/flasherService';
 import { applyChipToProjectFiles } from './project/chipProjectWriter';
 import { findChipByModel, getChipCategories, loadChipCatalog } from './project/chipCatalog';
 import type { F2mcChipInfo } from './project/chipCatalog';
@@ -20,6 +20,8 @@ import { getProgrammerSettings, initProgrammerSettings, updateProgrammerSetting 
 import { pickAndSetupToolchain } from './toolchain/toolchainInstaller';
 import { toWorkspaceRelativePath } from './common/pathUtils';
 import type { BuildKind, F2mcProjectConfig, F2mcProjectInfo } from './types';
+
+const IS_F2MC_LINK_CONTEXT = 'f2mc_workbench.isF2mcLinkProgrammer';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
 	const treeProvider = new F2mcProjectTreeProvider(context.extensionPath);
@@ -91,6 +93,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		treeProvider.setProject(config);
 		settingsTreeProvider.setProject(config);
 		await vscode.commands.executeCommand('setContext', PROJECT_CONTEXT, Boolean(config));
+		await vscode.commands.executeCommand('setContext', IS_F2MC_LINK_CONTEXT, getProgrammerSettings().programmerType === 'f2mcLink');
 		for (const item of statusBarItems) {
 			if (config) {
 				item.show();
@@ -185,8 +188,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				await withStatusBarSpin('f2mc_workbench.project.erase', () => runProjectCommand(treeProvider, loadCurrentProject, outputChannel, context.extensionPath, 'erase'));
 			}
 		}),
+
 		vscode.commands.registerCommand('f2mc_workbench.project.download', async () => {
 			await withStatusBarSpin('f2mc_workbench.project.download', () => runProjectCommand(treeProvider, loadCurrentProject, outputChannel, context.extensionPath, 'download'));
+		}),
+		vscode.commands.registerCommand('f2mc_workbench.flasher.verify', async () => {
+			const cfg = treeProvider.getProjectConfig();
+			const active = cfg ? (cfg.projects.find(p => p.isActive) ?? cfg.projects[0]) : undefined;
+			await runFlashVerify(active ? createBuildLayout(active) : undefined, outputChannel, context.extensionPath);
+		}),
+		vscode.commands.registerCommand('f2mc_workbench.flasher.readout', async () => {
+			const cfg = treeProvider.getProjectConfig();
+			const active = cfg ? (cfg.projects.find(p => p.isActive) ?? cfg.projects[0]) : undefined;
+			await runFlashReadout(active?.cpuName, outputChannel, context.extensionPath);
+		}),
+		vscode.commands.registerCommand('f2mc_workbench.flasher.recover', async () => {
+			const cfg = treeProvider.getProjectConfig();
+			const active = cfg ? (cfg.projects.find(p => p.isActive) ?? cfg.projects[0]) : undefined;
+			await runFlashRecover(active?.cpuName, outputChannel, context.extensionPath);
+		}),
+		vscode.commands.registerCommand('f2mc_workbench.flasher.powerStatus', async () => {
+			await runFlashPowerStatus(outputChannel);
 		}),
 		vscode.commands.registerCommand('f2mc_workbench.project.addProject', async (node?: F2mcProjectNode) => {
 			const config = treeProvider.getProjectConfig() ?? await ensureProjectLoaded(loadCurrentProject);
@@ -499,6 +521,7 @@ async function editProgrammerSetting(settingKey: F2mcProgrammerSettingKey): Prom
 		}, typeItems.find(item => item.value === current));
 		if (picked && picked.value !== current) {
 			await updateProgrammerSetting('programmerType', picked.value);
+			await vscode.commands.executeCommand('setContext', IS_F2MC_LINK_CONTEXT, picked.value === 'f2mcLink');
 			void vscode.window.showInformationMessage(`已切换编程器：${picked.label}。`);
 		}
 		return;
