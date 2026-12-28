@@ -36,6 +36,13 @@ function makeImage(start: number, len: number): HexImage {
 	return parseHexImage(text + hexLine(0, 1, []), CHIP);
 }
 
+function seedNvr(sim: SimProgrammer): void {
+	const vals = [0x55, 0xA6, 0x39];
+	for (let i = 0; i < 3; i++) {
+		sim.flash.set(0xFFBB + i, vals[i]);
+	}
+}
+
 function noCancel(): CancelToken {
 	return { cancelled: false };
 }
@@ -62,10 +69,12 @@ class InjectL1Sim extends SimProgrammer {
 }
 
 describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
-	it('写中途第 2 块 COMMIT 触发 0x0D：确认后只重发该 COMMIT（不重传 BEGIN/DATA），本任务后续写与安全位逐条附 A5', async () => {
+	it('写中途用户第 2 块 COMMIT 触发 0x0D：确认后只重发该 COMMIT（不重传 BEGIN/DATA），本任务后续写与安全位逐条附 A5', async () => {
 		const sim = new InjectL1Sim();
+		seedNvr(sim);
+		// 前 3 次 WRITE_COMMIT 是校准恢复（各 1 字节）；第 4 次是用户块 1，第 5 次是用户块 2 → 在第 5 次注入一次 0x0D
 		sim.targetCmd = Cmd.WRITE_COMMIT;
-		sim.rejectAtCall = 2; // 第 2 次 COMMIT 注入一次 0x0D（600B 分为 512B + 88B 两块）
+		sim.rejectAtCall = 5;
 		sim.rejectTimes = 1;
 		const client = new F2mcLinkClient(sim);
 		const image = makeImage(0x8000, 600);
@@ -86,47 +95,59 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 			noCancel()
 		);
 
-		deepEqual(prompts, [3600]); // 整个任务只确认一次
-		const beginCount = sim.frameLog.filter(f => f[1] === Cmd.WRITE_BEGIN).length;
+		deepEqual(prompts, [3600]);
+		const userBegins = sim.frameLog.filter(f => {
+			if (f[1] !== Cmd.WRITE_BEGIN) return false;
+			const addr = (f[4] << 8) | f[5];
+			return addr >= 0x8000 && addr < 0xFF00;
+		});
+		equal(userBegins.length, 2, '用户块恰好 2 次 WRITE_BEGIN，被拒块 BEGIN 未重传');
 		const dataCount = sim.frameLog.filter(f => f[1] === Cmd.WRITE_DATA).length;
-		const commitFrames = sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT);
-		equal(beginCount, 2, 'WRITE_BEGIN 不得因 0x0D 重传');
-		equal(dataCount, Math.ceil(512 / 56) + Math.ceil(88 / 56), 'WRITE_DATA 不得重传');
-		equal(commitFrames.length, 3, '2 个物理块共 3 次 COMMIT 尝试（其中一次被拒后重提）');
-		// 前两次（未授权首次尝试 + 被拒那次）不带 A5；重提的那次带 A5
+		equal(dataCount, Math.ceil(512 / 56) + Math.ceil(88 / 56) + report.crTrimFixed, '用户块 WRITE_DATA 未重传');
+		const userCommits = sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT).slice(report.crTrimFixed);
 		deepEqual(
-			commitFrames.map(f => [...f]),
+			userCommits.map(f => [...f]),
 			[
 				[0x80, Cmd.WRITE_COMMIT, 0, 0],
 				[0x80, Cmd.WRITE_COMMIT, 0, 0],
 				[0x80, Cmd.WRITE_COMMIT, 1, 0, 0xA5]
 			]
 		);
-		// 确认后本任务后续 WRITE_SECURE 也附带 0xA5
 		const secureFrames = sim.frameLog.filter(f => f[1] === Cmd.WRITE_SECURE);
 		deepEqual(
 			secureFrames.map(f => [...f]),
 			[[0x80, Cmd.WRITE_SECURE, 1, 0, 0xA5]]
 		);
-		// 被拒的 COMMIT 未写目标，确认后写入一次，最终镜像完整一致
 		equal(report.bytesWritten, 600);
 		equal(report.bytesVerified, 600);
-		equal(report.crTrimFixed, 0);
+		equal(report.crTrimFixed, 3);
 	});
 
-	it('授权确认只存在于当前任务栈上，绝不随连接或 RW 会话复用到下一次任务', async () => {
-		const sim = new InjectL1Sim();
-		sim.targetCmd = Cmd.WRITE_COMMIT;
-		sim.rejectAtCall = 1;
-		sim.rejectTimes = 0;
-		const client = new F2mcLinkClient(sim);
+	it('授权确认只存在于当前任务栈上，绝不随同一 client/连接复用到下一次任务', async () => {
+		class SwitchSim extends SimProgrammer {
+			public armed = false;
+			public override async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
+				if (request[1] === Cmd.WRITE_COMMIT) {
+					const lastBegin = [...this.frameLog].reverse().find(f => f[1] === Cmd.WRITE_BEGIN);
+					const addr = lastBegin ? (lastBegin[4] << 8) | lastBegin[5] : 0;
+					const isUserWrite = addr < 0xFF00;
+					if (isUserWrite && this.armed) {
+						this.armed = false; // 每次 arming 只拦一次
+						this.frameLog.push(Buffer.from(request));
+						return Buffer.from([0x80, 0x0D, 0x10, 0x0E]);
+					}
+				}
+				return super.dapTransfer(request, timeoutMs);
+			}
+		}
+		const sim = new SwitchSim();
+		seedNvr(sim);
+		const client = new F2mcLinkClient(sim); // 同一 client、同一连接连续跑两次任务
 		const image = makeImage(0x8000, 64);
 
-		// 任务 1：不触发拒绝
 		await program(client, image, { writeSecure: false, resetAfter: true, confirmLowVoltage: async () => true }, () => undefined, noCancel());
 
-		// 任务 2：同样通过同一 client 再烧（换目标内容），第 1 次 COMMIT 又遇 0x0D：必须重新弹窗，且用户拒绝后不发 A5
-		sim.rejectTimes = 1;
+		sim.armed = true; // 任务 2 开启首次用户 commit 注入 0x0D
 		let task2Prompts = 0;
 		await rejects(
 			program(
@@ -137,7 +158,7 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 					resetAfter: true,
 					confirmLowVoltage: async () => {
 						task2Prompts++;
-						return false; // 用户拒绝
+						return false;
 					}
 				},
 				() => undefined,
@@ -145,12 +166,14 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 			),
 			(error: ProgError) => error.kind === 'cancelled'
 		);
-		equal(task2Prompts, 1, '下一任务必须重新确认，不得复用上次授权');
+		equal(task2Prompts, 1, '任务 2 必须重新询问确认，不能沿用任务 1 的 approved');
 	});
 
-	it('用户拒绝（false/Esc/关闭）时不发送任何带 A5 的命令，也不重发被拒命令', async () => {
+	it('用户拒绝（false/Esc/关闭）时不发送任何带 A5 的擦写命令，也不重发被拒命令', async () => {
 		const sim = new InjectL1Sim();
-		sim.rejectAtCall = 1;
+		seedNvr(sim);
+		sim.targetCmd = Cmd.WRITE_COMMIT;
+		sim.rejectAtCall = 4; // 前 3 次是校准恢复 commit（正常通过），第 4 次是第一个用户 COMMIT
 		sim.rejectTimes = 1;
 		const client = new F2mcLinkClient(sim);
 		const image = makeImage(0x8000, 128);
@@ -160,20 +183,22 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 			(error: ProgError) => error.kind === 'cancelled'
 		);
 
-		const commits = sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT);
-		equal(commits.length, 1, '拒绝后不得重发 WRITE_COMMIT');
+		const userCommits = sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT).slice(3);
+		equal(userCommits.length, 1, '被拒绝的用户 WRITE_COMMIT 未重发');
+		equal(userCommits[0][2], 0, '未携带 0xA5');
 		for (const f of sim.frameLog) {
 			const len = f[2] | (f[3] << 8);
-			const isA5Only = len === 1 && f[4] === 0xA5;
-			const isCommitA5 = f[1] === Cmd.WRITE_COMMIT && len > 0;
-			ok(!isA5Only && !isCommitA5, '不得发出任何附带 0xA5 的擦写授权帧');
+			const hasA5 = f[4] === 0xA5 || (len >= 1 && f[f.length - 1] === 0xA5);
+			ok(!hasA5, `拒绝后不得出现任何带 0xA5 的载荷：${[...f].map(b => b.toString(16)).join(' ')}`);
 		}
 	});
 
 	it('无人值守（未提供 confirmLowVoltage 回调）遇 0x0D 直接返回 lowVoltage 拒绝，不重发', async () => {
 		const sim = new InjectL1Sim();
-		sim.rejectAtCall = 1;
-		sim.rejectTimes = 5; // 即便固件多次回 0x0D 也不应触发第二次请求
+		seedNvr(sim);
+		sim.targetCmd = Cmd.WRITE_COMMIT;
+		sim.rejectAtCall = 4; // 第 1 个用户 COMMIT
+		sim.rejectTimes = 5; // 若上层错误重发会再撞到 0x0D，借此暴露重发
 		const client = new F2mcLinkClient(sim);
 		const image = makeImage(0x8000, 64);
 
@@ -181,28 +206,31 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 			program(client, image, { writeSecure: false, resetAfter: true }, () => undefined, noCancel()),
 			(error: ProgError) => error.kind === 'lowVoltage' && error.mv === 3600
 		);
-		equal(sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT).length, 1);
-		equal(sim.writeCommitCount, 0, '被 0x0D 拒绝的写未触达目标');
+		const userCommits = sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT).slice(3);
+		equal(userCommits.length, 1, '无人值守拒绝后绝不重发用户 COMMIT');
+		equal(sim.writeCommitCount, 3, '只有前 3 次校准恢复发生物理写入，被 0x0D 拒绝的用户写未触达目标');
 	});
 
-	it('已发帧后压降（postWriteVoltageMv=3600）回 0x0C PWR_FAULT：绝不弹确认、绝不重发 COMMIT', async () => {
-		// 只在 WRITE_COMMIT 阶段模拟发帧后电压跌落到 3600mV（不影响前面的 ERASE 预检与擦后复测）
+	it('已发帧后压降回 0x0C PWR_FAULT：绝不弹确认、绝不重发 COMMIT', async () => {
 		class CommitSagSim extends SimProgrammer {
 			public override async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
-				const isCommit = request[1] === Cmd.WRITE_COMMIT;
-				if (isCommit) {
-					this.postWriteVoltageMv = 3600;
+				const lastBegin = [...this.frameLog].reverse().find(f => f[1] === Cmd.WRITE_BEGIN);
+				const addr = lastBegin ? (lastBegin[4] << 8) | lastBegin[5] : 0;
+				const isUserCommit = request[1] === Cmd.WRITE_COMMIT && addr < 0xFF00;
+				if (isUserCommit) {
+					this.postWriteVoltageMv = 3600; // 物理写已执行，结束后电压复测发现严重欠压 → 回 PWR_FAULT
 				}
 				try {
 					return await super.dapTransfer(request, timeoutMs);
 				} finally {
-					if (isCommit) {
+					if (isUserCommit) {
 						this.postWriteVoltageMv = undefined;
 					}
 				}
 			}
 		}
 		const sim = new CommitSagSim();
+		seedNvr(sim);
 		const client = new F2mcLinkClient(sim);
 		const image = makeImage(0x8000, 64);
 		let promptCalled = false;
@@ -225,11 +253,13 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 			(error: ProgError) => error.kind === 'deviceStatus' && error.status === StatusCode.PWR_FAULT
 		);
 		equal(promptCalled, false, '0x0C 绝不能进入低压确认弹窗');
-		equal(sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT).length, 1, '0x0C 绝不重发 COMMIT');
+		const userCommits = sim.frameLog.filter(f => f[1] === Cmd.WRITE_COMMIT).slice(3);
+		equal(userCommits.length, 1, '0x0C 绝不重发 COMMIT');
 	});
 
 	it('擦除前预检返回 0x0D 且物理擦除未执行：确认后仅对该 ERASE 附 A5 重提，物理擦除只跑一次', async () => {
 		const sim = new InjectL1Sim();
+		seedNvr(sim);
 		sim.targetCmd = Cmd.ERASE;
 		sim.rejectAtCall = 1;
 		sim.rejectTimes = 1;
@@ -264,6 +294,7 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 
 	it('eraseChip 独立擦除同样支持欠压确认（附 A5 重提一次）', async () => {
 		const sim = new InjectL1Sim();
+		seedNvr(sim);
 		sim.targetCmd = Cmd.ERASE;
 		sim.rejectAtCall = 1;
 		sim.rejectTimes = 1;

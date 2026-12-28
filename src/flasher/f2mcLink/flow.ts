@@ -1,14 +1,13 @@
-// 烧录流程状态机：完整烧录，含安全锁自动解锁、CR Trimming 检查回写、超时恢复与取消支持。
-// 移植自 F2MC-8FX-Programmer hmi/crates/f2mc-core/src/flow.rs。
-//
-// 完整流程：PING → ENTER_PGM（锁则自动整片擦除解锁重试一次）→ ERASE →
-// FLASH_INIT(0x02,0x7C) → CR Trimming 检查 → 分块 WRITE(≤512B) →
-// READ 校验(跳过 0xFFBB/BC/BD) → [WRITE_SECURE] → QUIT → RESET_RUN
+// 烧录流程状态机：对齐官方 F2MC-8FX-Programmer v0.3.0 hmi/crates/f2mc-core/src/flow.rs。
+// 完整流程：PING → 擦前只读备份 CR 校准（未锁片，预初始化进 RW 只读）→ 冷启动回 62500 → 电压预检 →
+// 单次整片 ERASE → FLASH_INIT(0x02,0x7C) → 从本片备份恢复擦空校准字节并复验（锁片做自洽检查） →
+// 分块 WRITE(≤512B，逐块 commit 前检查取消) → READ 逐字节校验(跳过 0xFFBB/BC/BD) → 校准只读复验 →
+// [WRITE_SECURE + QUIT] → [RESET_RUN]
 
 import { ProgError, StatusCode } from './errors';
 import type { HexImage } from './hexfile';
 import { CR_NVR_ADDRS, CR_RAM_ADDRS, FLASH_INIT_XX, FLASH_INIT_YY, VERIFY_SKIP } from './new8fx';
-import { F2mcLinkClient, READ_BLOCK_MAX, WRITE_BLOCK_MAX } from './proto';
+import { F2mcLinkClient, formatPowerStatus, PowerGrade, READ_BLOCK_MAX, WRITE_BLOCK_MAX } from './proto';
 
 export type FlowStage = 'ping' | 'enterPgm' | 'erase' | 'flashInit' | 'crTrim' | 'write' | 'verify' | 'secure' | 'done';
 
@@ -162,41 +161,8 @@ export async function program(
 	}
 	checkCancel(cancel);
 
-	// 到 SYNCED（安全锁自动解锁一次）
-	onEvent({ type: 'stage', stage: 'enterPgm' });
-	try {
-		await sessionBeginSynced(client, onEvent, cancel);
-	} catch (error) {
-		if (!(error instanceof ProgError && error.kind === 'securityLocked')) {
-			throw error;
-		}
-		onEvent({ type: 'warn', message: '目标已加安全锁，执行整片擦除解锁后重试' });
-		await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
-		report.unlocked = true;
-		try {
-			await enterPgmWithRecovery(client, onEvent, cancel);
-		} catch (retryError) {
-			if (retryError instanceof ProgError && retryError.kind === 'securityLocked') {
-				throw ProgError.transport('整片擦除解锁后仍处于安全锁状态');
-			}
-			throw retryError;
-		}
-	}
-	checkCancel(cancel);
-
-	onEvent({ type: 'stage', stage: 'erase' });
-	await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
-	checkCancel(cancel);
-
-	// FLASH_INIT（500 Kbps 切换由固件完成）
-	onEvent({ type: 'stage', stage: 'flashInit' });
-	await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
-	checkCancel(cancel);
-
-	// CR Trimming 检查（Spec 7.11）
-	onEvent({ type: 'stage', stage: 'crTrim' });
-	report.crTrimFixed = await crTrimCheck(client, onEvent);
-	checkCancel(cancel);
+	// 到达 SYNCED/单次擦除/CR 校准保护（含擦前校准备份、二次冷启动与电压预检）
+	const trim = await eraseChecked(client, onEvent, cancel, report, permit);
 
 	// 写入（分块 ≤512B）
 	onEvent({ type: 'stage', stage: 'write' });
@@ -221,8 +187,8 @@ export async function program(
 	onEvent({ type: 'stage', stage: 'verify' });
 	report.bytesVerified = await verifyImage(client, image, total, onEvent, cancel);
 
-	// 结束后再查一次 CR Trimming（写 0xFFBB 区后需再确认一致）
-	report.crTrimFixed += await crTrimCheck(client, onEvent);
+	// 结束后只读复验 CR 校准一致性（不再向 NVR 写回）
+	await verifyTrim(client, trim);
 
 	if (opts.writeSecure) {
 		onEvent({ type: 'stage', stage: 'secure' });
@@ -243,8 +209,8 @@ export async function program(
 }
 
 /**
- * 整片擦除流程：PING → ENTER_PGM → ERASE(0x0000)。
- * 目标加安全锁时 ENTER_PGM 不可用，固件允许锁态下直接整片擦除（同时解锁）——擦除目标本身已达成。
+ * 仅整片擦除（对齐官方 erase_only：同样走 erase_checked 保护流程）：
+ * 清除用户程序与解锁安全锁，同时保留/恢复本片出厂 CR 校准并复验；锁片无法预读备份时只做擦后自洽检查。
  */
 export async function eraseChip(
 	client: F2mcLinkClient,
@@ -261,23 +227,8 @@ export async function eraseChip(
 	}
 	checkCancel(cancel);
 
-	onEvent({ type: 'stage', stage: 'enterPgm' });
-	try {
-		await sessionBeginSynced(client, onEvent, cancel);
-	} catch (error) {
-		if (!(error instanceof ProgError && error.kind === 'securityLocked')) {
-			throw error;
-		}
-		onEvent({ type: 'warn', message: '目标已加安全锁，直接整片擦除解锁' });
-		onEvent({ type: 'stage', stage: 'erase' });
-		await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
-		onEvent({ type: 'stage', stage: 'done' });
-		return;
-	}
-	checkCancel(cancel);
-
-	onEvent({ type: 'stage', stage: 'erase' });
-	await eraseWithRecovery(client, 0x0000, onEvent, cancel, permit);
+	const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
+	await eraseChecked(client, onEvent, cancel, report, permit);
 	onEvent({ type: 'stage', stage: 'done' });
 }
 
@@ -311,40 +262,173 @@ async function verifyImage(client: F2mcLinkClient, image: HexImage, total: numbe
 	return verified;
 }
 
-/**
- * 会话入口：到达 SYNCED（握手有效）。
- * 新版固件允许从任意状态 ENTER_PGM，内部执行完整断电、放电、上电和握手流程。
- */
-async function sessionBeginSynced(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
-	await enterPgmWithRecovery(client, onEvent, cancel);
+type TrimTriple = [number, number, number];
+
+interface TrimPair {
+	flash: TrimTriple;
+	regs: TrimTriple;
 }
 
-/**
- * CR Trimming 检查（Spec 7.11）：读 NVR 与 RAM 镜像，不一致则把 RAM 值写回 NVR。
- * 真机 DA 不实现 Spec 7.9 的 0x55 命令（CR_TRIM_WRITE 恒回 ACK_ERROR），必须用普通写路径写 0xFFBB 起。
- * 返回修复的字节数。
- */
-async function crTrimCheck(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void): Promise<number> {
-	const hex = (value: number): string => `0x${value.toString(16).toUpperCase().padStart(2, '0')}`;
+/** 冷启动进入预算（available=true 表示本任务阶段尚有一次超时冷重试机会） */
+interface RetryBudget {
+	available: boolean;
+}
+
+/** 冷启动进入编程模式入口（超时重试与断电确认策略统一在此收口） */
+async function entryEnter(client: F2mcLinkClient, budget: RetryBudget, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
+	void budget;
+	void onEvent;
+	checkCancel(cancel);
+	try {
+		await client.enterPgm();
+	} catch (error) {
+		if (error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.TIMEOUT) {
+			throw ProgError.transport('进入编程模式超时：目标未就绪（放电/上电/握手超限）。若目标板有外部供电请先断开；大电容板请人工断电后重试');
+		}
+		if (error instanceof ProgError && error.kind === 'timeout') {
+			throw ProgError.transport('USB 等待进入编程模式超时，未再发送新命令。请确认目标不忙后重新连接编程器，勿拔 USB', true);
+		}
+		throw error;
+	}
+}
+
+/** 按 FFBB/BC/BD 顺序读出本片 NVR 与对应寄存器（FFBB↔0FE7, FFBC↔0FE4, FFBD↔0FE5） */
+async function readTrim(client: F2mcLinkClient): Promise<TrimPair> {
 	const nvr = await client.readBlock(CR_NVR_ADDRS[0], 3);
 	const ramLo = await client.readBlock(CR_RAM_ADDRS[1], 2); // 0x0FE4, 0x0FE5
 	const ramHi = await client.readBlock(CR_RAM_ADDRS[0], 1); // 0x0FE7
-	const ram = [ramHi[0], ramLo[0], ramLo[1]]; // 与 NVR 顺序对应：FFBB↔0FE7, FFBC↔0FE4, FFBD↔0FE5
+	return {
+		flash: [nvr[0], nvr[1], nvr[2]],
+		regs: [ramHi[0], ramLo[0], ramLo[1]]
+	};
+}
 
-	let fixed = 0;
-	for (let i = 0; i < 3; i++) {
-		if (nvr[i] === ram[i]) {
-			continue;
-		}
-		if (ram[i] === 0xFF) {
-			onEvent({ type: 'warn', message: `CR 校准失配 ${hex(CR_NVR_ADDRS[i])}: NVR=${hex(nvr[i])} 但 RAM 镜像为空(0xFF)，跳过回写` });
-			continue;
-		}
-		onEvent({ type: 'warn', message: `CR 校准失配 ${hex(CR_NVR_ADDRS[i])}: NVR=${hex(nvr[i])} RAM=${hex(ram[i])}，将 RAM 值经普通写路径回写 NVR` });
-		await client.writeBlock(CR_NVR_ADDRS[i], Buffer.from([ram[i]]));
-		fixed++;
+function fmtBytes(arr: readonly number[]): string {
+	return `[${arr.map(v => v.toString(16).toUpperCase().padStart(2, '0')).join(', ')}]`;
+}
+
+/** 只读核对校准：NVR 或寄存器全 0xFF、或按 trimMask 掩码后不一致即报错停止，绝不盲写 */
+async function checkedTrim(client: F2mcLinkClient): Promise<TrimTriple> {
+	const { flash, regs } = await readTrim(client);
+	const mask = client.trimMask;
+	const allFF = (a: readonly number[]): boolean => a[0] === 0xFF && a[1] === 0xFF && a[2] === 0xFF;
+	if (allFF(flash) || allFF(regs) || flash.some((v, i) => ((v ^ regs[i]) & mask) !== 0)) {
+		throw ProgError.transport(`CR 校准为空或不一致：NVR=${fmtBytes(flash)} 寄存器=${fmtBytes(regs)}，停止并保留现场`);
 	}
-	return fixed;
+	return [flash[0], flash[1], flash[2]];
+}
+
+/** 只读复验 CR 校准与预期备份一致（按 trimMask 掩码） */
+async function verifyTrim(client: F2mcLinkClient, expected: TrimTriple): Promise<void> {
+	const got = await checkedTrim(client);
+	const mask = client.trimMask;
+	if (got.some((v, i) => ((v ^ expected[i]) & mask) !== 0)) {
+		throw ProgError.transport(`CR 校准复验失败：预期=${fmtBytes(expected)} 读回=${fmtBytes(got)}，禁止继续擦写`);
+	}
+}
+
+/**
+ * 擦除与校准保护核心（对齐官方 v0.3.0 flow.rs 的 erase_checked）：
+ * - 未锁片：先 ENTER_PGM + FLASH_INIT 只读核对并备份本片 NVR 校准 → 二次冷启动回 62500 → 电压预检 → 只整擦一次；
+ * - 锁片：不能擦前备份，整擦解锁（这一次擦除已算数）后冷启动重进只做校准自洽检查；
+ * - 擦后：寄存器或 NVR 与备份非空冲突即停止且不覆盖；只对擦成 0xFF 的字节用本片擦前备份原值经普通写路径恢复并复验；
+ * - 擦除启动后到同轮校准恢复/检查完成前不响应中途取消（避免把芯片留在 NVR 校准空白的半擦除状态）。
+ */
+async function eraseChecked(
+	client: F2mcLinkClient,
+	onEvent: (event: FlowEvent) => void,
+	cancel: CancelToken,
+	report: FlowReport,
+	permit: WritePermit
+): Promise<TrimTriple> {
+	onEvent({ type: 'stage', stage: 'enterPgm' });
+	const budget: RetryBudget = { available: true };
+	let backup: TrimTriple | undefined;
+	try {
+		await entryEnter(client, budget, onEvent, cancel);
+		checkCancel(cancel);
+		onEvent({ type: 'log', message: '只读备份本片 CR 校准，请勿更换目标或断电' });
+		await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
+		const saved = await checkedTrim(client);
+		onEvent({ type: 'log', message: `擦前 FFBB/BC/BD=${fmtBytes(saved)}，冷启动回到 62500 进行整片擦除` });
+		await entryEnter(client, budget, onEvent, cancel);
+		backup = saved;
+	} catch (error) {
+		if (!(error instanceof ProgError && error.kind === 'securityLocked')) {
+			throw error;
+		}
+		onEvent({ type: 'warn', message: '目标已加安全锁，无法预读备份校准；整片擦除解锁后只能检查校准自洽性' });
+		backup = undefined;
+	}
+
+	// 最后一次冷启动后、提交擦除前查询 5V_OUT（仅固件 >=v0.3.0 支持）；确认前不发 ERASE
+	checkCancel(cancel);
+	if (client.supportsPowerStatus()) {
+		const power = await client.getPower();
+		onEvent({ type: 'log', message: formatPowerStatus(power) });
+		switch (power.grade) {
+			case PowerGrade.Severe:
+				await permit.confirm(power.mv, onEvent, cancel);
+				break;
+			case PowerGrade.Normal:
+			case PowerGrade.Drop:
+			case PowerGrade.Warning:
+				break;
+			default:
+				onEvent({ type: 'warn', message: `擦除前目标电压不满足擦写窗口：${formatPowerStatus(power)}，已关闭输出并停止` });
+				try {
+					await client.setPower(false);
+				} catch {
+					// 关断失败不掩盖原始电源故障
+				}
+				throw ProgError.deviceStatus(StatusCode.PWR_FAULT);
+		}
+	}
+
+	onEvent({ type: 'stage', stage: 'erase' });
+	await eraseWithRecovery(client, 0, onEvent, cancel, permit);
+	// 此处刻意不 checkCancel：先完成校准恢复与复验，避免取消后把芯片留在校准被擦空的状态
+
+	if (backup === undefined) {
+		report.unlocked = true;
+		onEvent({ type: 'log', message: '整片擦除解锁已完成（本次任务不再二次擦除），重新冷启动进入编程模式' });
+		const disabled: RetryBudget = { available: false };
+		await entryEnter(client, disabled, onEvent, cancel);
+	}
+
+	onEvent({ type: 'stage', stage: 'flashInit' });
+	await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
+	onEvent({ type: 'stage', stage: 'crTrim' });
+
+	if (backup !== undefined) {
+		const saved = backup;
+		const { flash, regs } = await readTrim(client);
+		const mask = client.trimMask;
+		const mismatch = (v: number, ref: number): boolean => ((v ^ ref) & mask) !== 0;
+		for (let i = 0; i < 3; i++) {
+			if (mismatch(regs[i], saved[i]) || (flash[i] !== 0xFF && mismatch(flash[i], saved[i]))) {
+				throw ProgError.transport(`擦后校准冲突：备份=${fmtBytes(saved)} NVR=${fmtBytes(flash)} 寄存器=${fmtBytes(regs)}，未覆盖任何校准字节，已停止`);
+			}
+		}
+		for (let i = 0; i < 3; i++) {
+			if (flash[i] === 0xFF && saved[i] !== 0xFF) {
+				onEvent({
+					type: 'warn',
+					message: `从本片擦前备份恢复 0x${CR_NVR_ADDRS[i].toString(16).toUpperCase()}（原校准值 0x${saved[i].toString(16).toUpperCase().padStart(2, '0')}）`
+				});
+				await client.stageWrite(CR_NVR_ADDRS[i], Buffer.from([saved[i]]));
+				await permit.submit(allow => client.commitWrite(allow), onEvent, cancel);
+				report.crTrimFixed++;
+			}
+		}
+		await verifyTrim(client, saved);
+		checkCancel(cancel);
+		return saved;
+	}
+
+	const trim = await checkedTrim(client);
+	checkCancel(cancel);
+	return trim;
 }
 
 /** 等待固件从长命令中返回（GET_STATE 轮询），每秒检查取消令牌 */
