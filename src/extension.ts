@@ -547,8 +547,8 @@ async function editProgrammerSetting(settingKey: F2mcProgrammerSettingKey): Prom
 	if (settingKey === 'secure' || settingKey === 'reset') {
 		const title = settingKey === 'secure' ? '写安全位' : '复位运行';
 		const descriptions = settingKey === 'secure'
-			? { on: '烧录完成后写安全位（0xFFFC=0x01），锁片后需整片擦除解锁（烧录时自动处理）', off: '不写安全位（默认）' }
-			: { on: '烧录完成后复位运行（编程器无复位硬件，实际为断电重新上电）（默认）', off: '保持编程模式，便于连续校验/读取' };
+			? { on: '烧录校验后写 0xFFFC=0x01 并发送 QUIT，保护随即生效；读取/校验遇锁停止，解锁需整片擦除且程序全丢', off: '不写安全位（默认）' }
+			: { on: '烧录完成后断电重新上电运行用户程序（默认；本板为模拟复位兼容模式）', off: '流程内不执行复位（写安全位时会话结束；操作结束插件仍会断开并释放 USB）' };
 		const current = settingKey === 'secure' ? settings.f2mcLinkSecure : settings.f2mcLinkReset;
 		const toggleItems = [
 			{ label: '开启', description: descriptions.on, value: true },
