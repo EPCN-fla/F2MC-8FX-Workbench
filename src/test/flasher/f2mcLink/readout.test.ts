@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 
 import type { ChipDef } from '../../../flasher/f2mcLink/chipdef';
 import { parseHexImage, totalBytes } from '../../../flasher/f2mcLink/hexfile';
-import { ReadFormat, ReadMode, Readout } from '../../../flasher/f2mcLink/readout';
+import { defaultReadoutFileName, listReadoutExportOptions, ReadFormat, ReadMode, Readout } from '../../../flasher/f2mcLink/readout';
 
 const CHIP: ChipDef = {
 	name: 'MB95F636H',
@@ -169,5 +169,19 @@ describe('f2mcLink/readout 导出编码', () => {
 				]
 			);
 		}
+	});
+
+	it('导出选项清单为 5 种有效组合且默认文件名安全规范', () => {
+		const opts = listReadoutExportOptions();
+		equal(opts.length, 5);
+		equal(opts.some(o => o.mode === ReadMode.Compact && o.format === ReadFormat.Binary), false, '不提供 Compact BIN');
+		deepEqual(opts.map(o => defaultReadoutFileName('mb95f636h', o)), [
+			'MB95F636H-flash-full.hex',
+			'MB95F636H-flash-full.mhx',
+			'MB95F636H-flash-compact.hex',
+			'MB95F636H-flash-compact.mhx',
+			'MB95F636H-flash-full-bin.bin'
+		]);
+		equal(defaultReadoutFileName('MB/95 F 63:6H', opts[0]), 'MB_95_F_63_6H-flash-full.hex', '文件名特殊字符被替换为下划线');
 	});
 });

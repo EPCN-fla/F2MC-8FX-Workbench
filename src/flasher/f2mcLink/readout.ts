@@ -114,3 +114,70 @@ function writeRecordLine(addr: number, data: Buffer, srec: boolean): string {
 	const checksum = -sum & 0xFF;
 	return `:${h2(count)}${h2(hi)}${h2(lo)}00${hexData}${h2(checksum)}`;
 }
+
+export interface ReadoutExportOption {
+	/** QuickPick 显示标题 */
+	label: string;
+	/** QuickPick 详细说明 */
+	detail: string;
+	/** 编码模式 */
+	mode: ReadMode;
+	/** 编码格式 */
+	format: ReadFormat;
+	/** 建议文件扩展名（不含点） */
+	ext: string;
+	/** 默认文件名中的用途标识（仅字母短横线） */
+	tag: string;
+}
+
+/** 官方支持且适合备份的 5 种导出组合（Full/Compact × HEX/S-record + Full BIN；Compact BIN 无意义不提供） */
+export function listReadoutExportOptions(): ReadonlyArray<ReadoutExportOption> {
+	return [
+		{
+			label: 'Intel HEX — 完整备份（Full，含校准区与安全位）',
+			detail: '保留全部物理地址与读取内容；再烧回本插件时仍会按导入规则剔除 NVR/安全位',
+			mode: ReadMode.Full,
+			format: ReadFormat.IntelHex,
+			ext: 'hex',
+			tag: 'full'
+		},
+		{
+			label: 'S-record (MHX) — 完整备份（Full，含校准区与安全位）',
+			detail: '保留物理地址的 S1 记录；再烧时按导入规则保护 NVR/安全位',
+			mode: ReadMode.Full,
+			format: ReadFormat.SRecord,
+			ext: 'mhx',
+			tag: 'full'
+		},
+		{
+			label: 'Intel HEX — 精简导出（Compact，去空白并保护校准）',
+			detail: '剔除 NVR(0xFFBB~0xFFBF) 与安全位(0xFFFC) 并跳过全 0xFF 的 16B 块；若精简后全空则不生成文件',
+			mode: ReadMode.Compact,
+			format: ReadFormat.IntelHex,
+			ext: 'hex',
+			tag: 'compact'
+		},
+		{
+			label: 'S-record (MHX) — 精简导出（Compact，去空白并保护校准）',
+			detail: '剔除 NVR/安全位并跳过全 0xFF 的 16B 块；若精简后全空则不生成文件',
+			mode: ReadMode.Compact,
+			format: ReadFormat.SRecord,
+			ext: 'mhx',
+			tag: 'compact'
+		},
+		{
+			label: 'Binary (BIN) — 完整紧凑备份（Full，不含空洞填充）',
+			detail: '按物理地址升序紧密拼接各 RC 段，不含地址信息、不填充段间空洞；不能直接回烧，仅作紧凑归档',
+			mode: ReadMode.Full,
+			format: ReadFormat.Binary,
+			ext: 'bin',
+			tag: 'full-bin'
+		}
+	];
+}
+
+/** 生成安全的默认导出文件名（型号中非 [A-Z0-9_-] 字符替换为下划线） */
+export function defaultReadoutFileName(chipName: string, option: ReadoutExportOption): string {
+	const safeChip = chipName.toUpperCase().replace(/[^A-Z0-9_-]/g, '_') || 'TARGET';
+	return `${safeChip}-flash-${option.tag}.${option.ext}`;
+}
