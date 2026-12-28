@@ -27,11 +27,16 @@ export async function loadF2mcLinkChipTable(extensionPath: string): Promise<Chip
 	return parseChipsCsv(await fs.promises.readFile(csvPath, 'latin1'));
 }
 
-/** 用户友好地展示流程错误：预期内 ProgError 只弹干净提示，非预期 stack 写日志；取消提示物理擦除不可逆风险 */
-function reportSessionError(error: unknown, failurePrefix: string, log: (m: string) => void): void {
+/** 用户友好地展示流程错误：预期内 ProgError 只弹干净提示，非预期 stack 写日志；破坏性操作取消才提示整擦风险 */
+function reportSessionError(error: unknown, failurePrefix: string, log: (m: string) => void, destructive = true): void {
 	if (error instanceof ProgError && error.kind === 'cancelled') {
-		log('操作已取消。注意：若取消发生在物理整片擦除启动后，擦除与校准恢复可能已执行，原用户程序可能已被清除。');
-		void vscode.window.showInformationMessage('F2MC-LINK 操作已取消（若整片擦除已启动，芯片原程序可能已被擦除，详见输出日志）。');
+		if (destructive) {
+			log('操作已取消。注意：若取消发生在物理整片擦除启动后，擦除与校准恢复可能已执行，原用户程序可能已被清除。');
+			void vscode.window.showInformationMessage('F2MC-LINK 操作已取消（若整片擦除已启动，芯片原程序可能已被擦除，详见输出日志）。');
+		} else {
+			log('操作已取消（未执行擦除）。');
+			void vscode.window.showInformationMessage('F2MC-LINK 操作已取消（未执行擦除）。');
+		}
 		return;
 	}
 	const message = error instanceof Error ? error.message : String(error);
@@ -213,13 +218,28 @@ function canCommunicateWithSession(transport: HidTransport, bodyError: unknown, 
 interface SessionRunOptions<V> {
 	title: string;
 	failurePrefix: string;
+	/** 是否为可能触发擦除/写入的破坏性会话（用于取消提示文案区分） */
+	destructive?: boolean;
+	/** 是否跳过收尾阶段的额外 GET_POWER 采样日志（供纯电压查询命令避免重复采样） */
+	skipPostPowerLog?: boolean;
 	log: (msg: string) => void;
 	body: (ctx: FlashSessionContext, progress: vscode.Progress<{ message?: string }>) => Promise<V>;
+}
+
+/** 在当前已打开会话上先 PING 确认 F2MC-LINK 身份与版本，再下发 SET_CHIP（对齐官方 CLI 顺序） */
+async function prepareChipSession(ctx: FlashSessionContext, chip: ChipDef, log: (msg: string) => void): Promise<void> {
+	await ctx.client.ping();
+	if (ctx.cancel.cancelled) {
+		throw ProgError.cancelled();
+	}
+	log(`下发型号 SET_CHIP: ${chip.name}`);
+	await ctx.client.setChip(chip.name);
 }
 
 /** 通用单次 F2MC-LINK 会话执行器：选通道、取消令牌、进度与事件汇接、现场保护收尾、优雅关闭句柄 */
 async function runFlasherSession<V>(opts: SessionRunOptions<V>): Promise<RunOutcome<V>> {
 	const { log } = opts;
+	const destructive = opts.destructive ?? true;
 	try {
 		return await vscode.window.withProgress(
 			{
@@ -228,86 +248,96 @@ async function runFlasherSession<V>(opts: SessionRunOptions<V>): Promise<RunOutc
 				cancellable: true
 			},
 			async (progress, token): Promise<RunOutcome<V>> => {
-				progress.report({ message: '连接编程器…' });
-				const channel = await pickChannel();
-				if (!channel) {
-					return { completed: false }; // pickChannel 已提示原因（未发现/被占用/用户取消选择）
-				}
-				log(`通道: ${describeChannel(channel)}`);
-
-				const cancel: CancelToken = { cancelled: false };
+				// 必须在 pickChannel 之前订阅取消令牌，否则通道枚举/选择期间点击取消会被静默忽略
+				const cancel: CancelToken = { cancelled: token.isCancellationRequested };
 				const cancellation = token.onCancellationRequested(() => {
 					cancel.cancelled = true;
 				});
-				const transport = new HidTransport(channel);
-				transport.setCancel(cancel);
-				const client = new F2mcLinkClient(transport);
-
-				const onEvent = (event: FlowEvent): void => {
-					if (event.type === 'stage') {
-						const text = STAGE_LABELS[event.stage];
-						progress.report({ message: `${text}…` });
-						if (event.stage !== 'done') {
-							log(`=== ${text} ===`);
-						}
-					} else if (event.type === 'progress') {
-						progress.report({ message: `${STAGE_LABELS[event.stage]} ${event.done}/${event.total} 字节…` });
-					} else if (event.type === 'warn') {
-						log(`警告: ${event.message}`);
-					} else {
-						log(event.message);
+				try {
+					progress.report({ message: '连接编程器…' });
+					const channel = await pickChannel();
+					if (cancel.cancelled) {
+						log('操作已取消（尚未打开编程器会话）。');
+						return { completed: false };
 					}
-				};
+					if (!channel) {
+						return { completed: false }; // pickChannel 已提示原因（未发现/被占用/用户取消选择）
+					}
+					log(`通道: ${describeChannel(channel)}`);
 
-				let box: { value: V } | undefined;
-				let bodyError: unknown;
-				try {
-					const value = await opts.body({ client, transport, cancel, confirmLowVoltage: makeLowVoltageConfirmer(), onEvent }, progress);
-					box = { value };
-				} catch (error) {
-					bodyError = error;
-				}
+					const transport = new HidTransport(channel);
+					transport.setCancel(cancel);
+					const client = new F2mcLinkClient(transport);
 
-				const preserveScene = transport.requiresReconnect() || (bodyError instanceof ProgError && bodyError.preserveScene);
-				try {
-					if (canCommunicateWithSession(transport, bodyError, preserveScene)) {
-						if (client.supportsPowerStatus()) {
-							try {
-								const power = await client.getPower();
-								// 必须在 DISCONNECT 之前读：DISCONNECT 会清除固件保存的最近擦除电压极值
-								log(`结束电压采样：${formatPowerStatus(power)}`);
-							} catch {
-								// 诊断采样失败不阻塞关闭
+					const onEvent = (event: FlowEvent): void => {
+						if (event.type === 'stage') {
+							const text = STAGE_LABELS[event.stage];
+							progress.report({ message: `${text}…` });
+							if (event.stage !== 'done') {
+								log(`=== ${text} ===`);
 							}
+						} else if (event.type === 'progress') {
+							progress.report({ message: `${STAGE_LABELS[event.stage]} ${event.done}/${event.total} 字节…` });
+						} else if (event.type === 'warn') {
+							log(`警告: ${event.message}`);
+						} else {
+							log(event.message);
 						}
-						try {
-							await client.disconnect();
-						} catch {
-							// 断开通知失败不阻塞释放句柄
-						}
-					} else {
-						log('会话结果未知或传输失步：未向编程器发送 DISCONNECT。已停止发送命令并释放 USB；请保持接线与供电、勿拔 USB，确认目标不忙后再重连。');
+					};
+
+					let box: { value: V } | undefined;
+					let bodyError: unknown;
+					try {
+						const value = await opts.body({ client, transport, cancel, confirmLowVoltage: makeLowVoltageConfirmer(), onEvent }, progress);
+						box = { value };
+					} catch (error) {
+						bodyError = error;
 					}
+
+					const preserveScene = transport.requiresReconnect() || (bodyError instanceof ProgError && bodyError.preserveScene);
+					try {
+						if (canCommunicateWithSession(transport, bodyError, preserveScene)) {
+							if (!opts.skipPostPowerLog && client.supportsPowerStatus()) {
+								try {
+									const power = await client.getPower();
+									// 必须在 DISCONNECT 之前读：DISCONNECT 会清除固件保存的最近擦除电压极值
+									log(`结束电压采样：${formatPowerStatus(power)}`);
+								} catch {
+									// 诊断采样失败不阻塞关闭
+								}
+							}
+							try {
+								await client.disconnect();
+							} catch {
+								// 断开通知失败不阻塞释放句柄
+							}
+						} else if (preserveScene) {
+							log('会话结果未知或传输失步：未向编程器发送 DISCONNECT。已停止发送命令并释放 USB；请保持接线与供电、勿拔 USB，确认目标不忙后再重连。');
+						} else {
+							log('操作异常中止：已按现场保护策略跳过 DISCONNECT 并释放 USB，请结合输出日志检查现场状态。');
+						}
+					} finally {
+						try {
+							await transport.close();
+						} catch {
+							// 关闭兜底不抛出
+						}
+					}
+
+					if (box !== undefined) {
+						return { completed: true, value: box.value };
+					}
+					if (bodyError !== undefined) {
+						throw bodyError;
+					}
+					return { completed: false };
 				} finally {
 					cancellation.dispose();
-					try {
-						await transport.close();
-					} catch {
-						// 关闭兜底不抛出
-					}
 				}
-
-				if (box !== undefined) {
-					return { completed: true, value: box.value };
-				}
-				if (bodyError !== undefined) {
-					throw bodyError;
-				}
-				return { completed: false };
 			}
 		);
 	} catch (error) {
-		reportSessionError(error, opts.failurePrefix, log);
+		reportSessionError(error, opts.failurePrefix, log, destructive);
 		return { completed: false };
 	}
 }
@@ -381,10 +411,10 @@ export async function runF2mcLinkDownload(layout: BuildLayout | undefined, outpu
 	const outcome = await runFlasherSession<FlowReport>({
 		title: 'F2MC-LINK 烧录',
 		failurePrefix: '烧录失败',
+		destructive: true,
 		log,
 		body: async ctx => {
-			log(`下发型号 SET_CHIP: ${chip.name}`);
-			await ctx.client.setChip(chip.name);
+			await prepareChipSession(ctx, chip, log);
 			return program(
 				ctx.client,
 				image,
@@ -418,16 +448,6 @@ export async function runF2mcLinkDownload(layout: BuildLayout | undefined, outpu
  */
 export async function runF2mcLinkErase(outputChannel: vscode.OutputChannel, cpuName?: string, extensionPath?: string): Promise<void> {
 	const resolvedExtPath = extensionPath ?? vscode.extensions.getExtension('Fla1337.f2mc-8fx-workbench')?.extensionPath ?? '';
-	const confirm = '确认';
-	const cancel = '取消';
-	const choice = await vscode.window.showWarningMessage(
-		'确认整片擦除目标芯片？芯片内用户程序将全部清除并解除安全锁（程序不可恢复）。未锁片会自动备份并恢复出厂 CR 校准；锁片无法预读，擦后仅检查校准自洽性，若校准已丢失将中止。擦除期间请勿断电或拔 USB。',
-		confirm,
-		cancel
-	);
-	if (choice !== confirm) {
-		return;
-	}
 	if (!resolvedExtPath) {
 		void vscode.window.showErrorMessage('无法定位插件安装目录以加载芯片型号库。');
 		return;
@@ -438,8 +458,19 @@ export async function runF2mcLinkErase(outputChannel: vscode.OutputChannel, cpuN
 	if (!chipTable) {
 		return;
 	}
+	// 先校验目标型号并拦截禁区，再弹窗让用户核对具体型号确认擦除
 	const chip = await resolveChipForOperation(chipTable, cpuName, '整片擦除', true);
 	if (!chip) {
+		return;
+	}
+
+	const confirm = '确认整片擦除';
+	const choice = await vscode.window.showWarningMessage(
+		`确认整片擦除目标芯片 ${chip.name}？芯片内用户程序将全部清除并解除安全锁（程序不可恢复）。未锁片会自动备份并恢复出厂 CR 校准；锁片无法预读，擦后仅检查校准自洽性，若校准已丢失将中止。擦除期间请勿断电或拔 USB。`,
+		{ modal: true },
+		confirm
+	);
+	if (choice !== confirm) {
 		return;
 	}
 	log(`目标型号: ${chip.name}（${rangesDesc(chip)}）`);
@@ -447,9 +478,10 @@ export async function runF2mcLinkErase(outputChannel: vscode.OutputChannel, cpuN
 	const outcome = await runFlasherSession<{ done: true }>({
 		title: 'F2MC-LINK 擦除',
 		failurePrefix: '擦除失败',
+		destructive: true,
 		log,
 		body: async ctx => {
-			await ctx.client.setChip(chip.name);
+			await prepareChipSession(ctx, chip, log);
 			await eraseChip(ctx.client, ctx.onEvent, ctx.cancel, ctx.confirmLowVoltage);
 			return { done: true };
 		}
@@ -512,9 +544,10 @@ export async function runF2mcLinkVerify(layout: BuildLayout | undefined, outputC
 	const outcome = await runFlasherSession<number>({
 		title: 'F2MC-LINK 仅校验',
 		failurePrefix: '仅校验失败',
+		destructive: false,
 		log,
 		body: async ctx => {
-			await ctx.client.setChip(chip.name);
+			await prepareChipSession(ctx, chip, log);
 			return verifyOnly(ctx.client, image, ctx.onEvent, ctx.cancel);
 		}
 	});
@@ -556,9 +589,10 @@ export async function runF2mcLinkReadout(cpuName: string | undefined, outputChan
 	const outcome = await runFlasherSession<Readout>({
 		title: 'F2MC-LINK 读取备份',
 		failurePrefix: '读取失败',
+		destructive: false,
 		log,
 		body: async ctx => {
-			await ctx.client.setChip(chip.name);
+			await prepareChipSession(ctx, chip, log);
 			return readFlash(ctx.client, chip, ctx.onEvent, ctx.cancel);
 		}
 	});
@@ -603,29 +637,24 @@ export async function runF2mcLinkReadout(cpuName: string | undefined, outputChan
 
 /** 破坏性链路恢复（recover）：强确认后单次整擦 + 校准恢复 + 独立冷启动复验 */
 export async function runF2mcLinkRecover(cpuName: string | undefined, outputChannel: vscode.OutputChannel, extensionPath: string): Promise<void> {
-	const confirm = '确认执行破坏性恢复（整片擦除）';
-	const picked = await vscode.window.showWarningMessage(
-		'警告：F2MC-LINK 恢复（recover）是破坏性操作！会整片擦除一次清空全部用户程序并解除安全锁，恢复/检查 CR 校准后做独立冷启动复验。它不会恢复用户程序，也无法越过完全无法握手的硬件故障。请勿用于普通连接检查。',
-		{ modal: true },
-		confirm,
-		'取消'
-	);
-	if (picked !== confirm) {
-		return;
-	}
-
 	const log = makeLog(outputChannel, 'recover');
-	const resolvedExtPath = extensionPath ?? vscode.extensions.getExtension('Fla1337.f2mc-8fx-workbench')?.extensionPath ?? '';
-	if (!resolvedExtPath) {
-		void vscode.window.showErrorMessage('无法定位插件安装目录。');
-		return;
-	}
-	const chipTable = await loadChipTableOrNotify(resolvedExtPath);
+	const chipTable = await loadChipTableOrNotify(extensionPath);
 	if (!chipTable) {
 		return;
 	}
+	// 先校验目标型号并拦截禁区，再弹窗让用户核对具体型号确认破坏性恢复
 	const chip = await resolveChipForOperation(chipTable, cpuName, '链路恢复（recover）', true);
 	if (!chip) {
+		return;
+	}
+
+	const confirm = '确认执行破坏性恢复（整片擦除）';
+	const picked = await vscode.window.showWarningMessage(
+		`警告：对 ${chip.name} 执行 F2MC-LINK 恢复（recover）是破坏性操作！会整片擦除一次清空全部用户程序并解除安全锁，恢复/检查 CR 校准后做独立冷启动复验。它不会恢复用户程序，也无法越过完全无法握手的硬件故障。请勿用于普通连接检查。`,
+		{ modal: true },
+		confirm
+	);
+	if (picked !== confirm) {
 		return;
 	}
 	log(`恢复目标型号: ${chip.name}（破坏性：整片擦除用户程序）`);
@@ -633,9 +662,10 @@ export async function runF2mcLinkRecover(cpuName: string | undefined, outputChan
 	const outcome = await runFlasherSession<FlowReport>({
 		title: 'F2MC-LINK 链路恢复',
 		failurePrefix: '恢复失败',
+		destructive: true,
 		log,
 		body: async ctx => {
-			await ctx.client.setChip(chip.name);
+			await prepareChipSession(ctx, chip, log);
 			return recover(ctx.client, ctx.onEvent, ctx.cancel, ctx.confirmLowVoltage);
 		}
 	});
@@ -652,6 +682,8 @@ export async function runF2mcLinkPowerStatus(outputChannel: vscode.OutputChannel
 	const outcome = await runFlasherSession<{ supported: boolean; text: string }>({
 		title: 'F2MC-LINK 查询目标电压',
 		failurePrefix: '电压查询失败',
+		destructive: false,
+		skipPostPowerLog: true,
 		log,
 		body: async ctx => {
 			await ctx.client.ping();
