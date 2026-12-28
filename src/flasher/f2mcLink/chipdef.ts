@@ -141,7 +141,7 @@ export function parseChipsCsv(csvText: string): ChipDef[] {
 			fram: !name.startsWith('MB95F')
 		});
 	}
-	chips.sort((left, right) => left.name.localeCompare(right.name));
+	chips.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 	return chips;
 }
 
