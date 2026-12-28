@@ -6,11 +6,9 @@
 
 **Leave legacy SOFTUNE behind — import projects, write code with IntelliSense, build, and flash Fujitsu F2MC-8L/8FX MCUs right inside VS Code.**
 
-[![Version](https://img.shields.io/badge/Version-0.2.2-1F6FEB?style=flat-square)](CHANGELOG.md)
-[![VS Code](https://img.shields.io/badge/VS%20Code-%5E1.123.0-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white)](package.json)
-[![F2MC-LINK](https://img.shields.io/badge/F2MC--LINK-FW%20v0.3.0-2EA44F?style=flat-square)](https://github.com/EPCN-fla/F2MC-8FX-Programmer)
-[![License](https://img.shields.io/github/license/EPCN-fla/F2MC-8FX-Workbench?style=flat-square&color=orange)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/EPCN-fla/F2MC-8FX-Workbench?style=flat-square)](https://github.com/EPCN-fla/F2MC-8FX-Workbench/stargazers)
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-0.2.2-1F6FEB?style=flat-square" alt="Version" /></a> <a href="package.json"><img src="https://img.shields.io/badge/VS%20Code-%5E1.123.0-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="VS Code" /></a> <a href="https://github.com/EPCN-fla/F2MC-8FX-Programmer"><img src="https://img.shields.io/badge/F2MC--LINK-FW%20v0.3.0-2EA44F?style=flat-square" alt="F2MC-LINK" /></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/EPCN-fla/F2MC-8FX-Workbench?style=flat-square&color=orange" alt="License" /></a> <a href="https://github.com/EPCN-fla/F2MC-8FX-Workbench/stargazers"><img src="https://img.shields.io/github/stars/EPCN-fla/F2MC-8FX-Workbench?style=flat-square" alt="Stars" /></a>
+</p>
 
 [简体中文](README.md) &nbsp;|&nbsp; **English**
 
@@ -71,21 +69,28 @@ flowchart LR
 
 ## 🔥 Flashing Guide
 
-Pick your programmer under **Settings → Programmer Config → Model**. Here is a quick side-by-side overview:
-
-| Feature | F2MC-LINK (Open-Source DIY) | Zeztek EasyProgramer |
-| :--- | :--- | :--- |
-| **Interface & Driver** | USB HID — driverless plug-and-play | USB Serial (CP210x driver) |
-| **Image Formats** | Intel HEX (`.hex/.ihx/.ehx`) & S-record (`.mhx/.s19/.mot`) | S-record only (`.mhx/.s19`) |
-| **Supported MCUs** | Built-in 216 `FMC8FX` table (167 allowed; incompatible parts auto-blocked) | `MB95F636H/K` (verified), `MB95F634H/K` (table aligned, unverified) |
-| **Target Power** | **Fixed switched 5 V** (no 3.3 V mode) | Switchable 5 V / 3.3 V |
-| **Extra Capabilities** | Flash, standalone erase, verify-only, readout export, recovery, voltage monitor | Online & offline modes (supports standalone button flashing) |
+Switch to the programmer you use under **Settings → Programmer Config → Model**. The extension currently supports **Zeztek EasyProgramer** and **F2MC-LINK**.
 
 ---
 
-### 1. F2MC-LINK Programmer (Recommended)
+### 1. Zeztek EasyProgramer
 
-Works natively with the open-source [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer) and is fully adapted to **Firmware v0.3.0 & Hardware v1.2** (backward compatible with v0.2.0 firmware, minus voltage monitoring). **No external host software required.**
+- **Interface & Coverage**: USB Serial (CP210x driver), S-record (`.mhx` / `.s19`) only; supports Online / Offline modes and 5 V / 3.3 V target power; built-in support for `MB95F636H/K` (hardware verified) and `MB95F634H/K` (table aligned, pending hardware verification).
+- **How to Flash**:
+  1. Build your project into **`.mhx` or `.s19`** format (Intel HEX is not supported).
+  2. Plug in the Zeztek USB programmer and **keep the target board unpowered** (powered by the programmer box).
+  3. Select `Zeztek` under **Settings → Programmer Config** (serial port auto-detects by default, or pick one manually).
+  4. Press `F8` or click **Flash**. When done, match the last 4 hex digits of the reported checksum against the programmer's 7-segment display.
+- **Good to Know**:
+  - **Driver**: Windows 10/11 usually installs the CP210x USB-to-UART driver automatically; otherwise install it from Silicon Labs or your programmer bundle.
+  - **Consecutive Flashes**: **Power-cycle the programmer box between flashes** (its firmware requires a fresh power-up for each new session). In Offline mode, you can also disconnect from PC and press the box's physical button to flash.
+  - Do not unplug or force-cancel mid-flash.
+
+---
+
+### 2. F2MC-LINK Programmer
+
+Works natively with the open-source [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer) over driverless USB HID (**no external host software required**), adapted to **Firmware v0.3.0 & Hardware v1.2** (backward compatible with v0.2.0 firmware, minus voltage monitoring). Supports Intel HEX (`.hex/.ihx/.ehx`) and S-record (`.mhx/.s19/.mot`) images with a fixed switched 5 V target output.
 
 > System note: USB HID requires no driver, while this extension targets VS Code `^1.123.0` (Windows 10/11, Linux, or macOS — Windows 7 is no longer supported by VS Code).
 
@@ -153,20 +158,6 @@ In plain terms, here is how it protects your hardware:
 
 ---
 
-### 2. Zeztek EasyProgramer
-
-- **How to Flash**:
-  1. Build your project into **`.mhx` or `.s19`** format (Intel HEX is not supported).
-  2. Plug in the Zeztek USB programmer and **keep the target board unpowered** (powered by the programmer box).
-  3. Select `Zeztek` under **Settings → Programmer Config** (choose Offline/Online mode, 5 V / 3.3 V; serial port auto-detects by default).
-  4. Press `F8` or click **Flash**. When done, match the last 4 hex digits of the reported checksum against the programmer's 7-segment display.
-- **Good to Know**:
-  - **Driver**: Windows 10/11 usually installs the CP210x USB-to-UART driver automatically; otherwise install it from Silicon Labs or your programmer bundle.
-  - **Consecutive Flashes**: **Power-cycle the programmer box between flashes** (its firmware requires a fresh power-up for each new session). In Offline mode, you can also disconnect from PC and press the box's physical button to flash.
-  - Do not unplug or force-cancel mid-flash.
-
----
-
 <a id="roadmap"></a>
 
 ## 🗺️ Roadmap
@@ -219,28 +210,11 @@ Press **F5** in VS Code to launch the Extension Development Host.
 
 ## 👥 Contributors
 
-Thanks to everyone who has contributed to this project:
+Thanks to all contributors:
 
-<div align="center">
-<table>
-  <tr>
-    <td align="center" width="160">
-      <a href="https://github.com/EPCN-fla">
-        <img src="https://github.com/EPCN-fla.png?size=100" width="72" height="72" alt="Fla1337" /><br />
-        <b>Fla1337</b>
-      </a><br />
-      <sub>Creator · Core & F2MC-LINK</sub>
-    </td>
-    <td align="center" width="160">
-      <a href="https://github.com/wwyr">
-        <img src="https://github.com/wwyr.png?size=100" width="72" height="72" alt="DestinyW" /><br />
-        <b>DestinyW</b>
-      </a><br />
-      <sub>Build Fixes · Zeztek Flasher</sub>
-    </td>
-  </tr>
-</table>
-</div>
+<a href="https://github.com/EPCN-fla/F2MC-8FX-Workbench/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=EPCN-fla/F2MC-8FX-Workbench" alt="Contributors" />
+</a>
 
 ---
 

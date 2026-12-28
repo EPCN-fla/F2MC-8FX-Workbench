@@ -6,11 +6,9 @@
 
 **告别老旧的 SOFTUNE，直接在 VS Code 里完成富士通 F2MC-8L/8FX 单片机的导入、写代码、编译与一键烧录。**
 
-[![Version](https://img.shields.io/badge/Version-0.2.2-1F6FEB?style=flat-square)](CHANGELOG.md)
-[![VS Code](https://img.shields.io/badge/VS%20Code-%5E1.123.0-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white)](package.json)
-[![F2MC-LINK](https://img.shields.io/badge/F2MC--LINK-FW%20v0.3.0-2EA44F?style=flat-square)](https://github.com/EPCN-fla/F2MC-8FX-Programmer)
-[![License](https://img.shields.io/github/license/EPCN-fla/F2MC-8FX-Workbench?style=flat-square&color=orange)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/EPCN-fla/F2MC-8FX-Workbench?style=flat-square)](https://github.com/EPCN-fla/F2MC-8FX-Workbench/stargazers)
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-0.2.2-1F6FEB?style=flat-square" alt="Version" /></a> <a href="package.json"><img src="https://img.shields.io/badge/VS%20Code-%5E1.123.0-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="VS Code" /></a> <a href="https://github.com/EPCN-fla/F2MC-8FX-Programmer"><img src="https://img.shields.io/badge/F2MC--LINK-FW%20v0.3.0-2EA44F?style=flat-square" alt="F2MC-LINK" /></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/EPCN-fla/F2MC-8FX-Workbench?style=flat-square&color=orange" alt="License" /></a> <a href="https://github.com/EPCN-fla/F2MC-8FX-Workbench/stargazers"><img src="https://img.shields.io/github/stars/EPCN-fla/F2MC-8FX-Workbench?style=flat-square" alt="Stars" /></a>
+</p>
 
 **简体中文** &nbsp;|&nbsp; [English](README.en.md)
 
@@ -71,21 +69,28 @@ flowchart LR
 
 ## 🔥 烧录指南
 
-先在左侧 **设置 → 编程器配置 → 型号选择** 里挑好你的编程器。两款编程器的区别一眼就能看明白：
-
-| 对比项 | F2MC-LINK（开源自制编程器） | 上海泽兆（Zeztek EasyProgramer） |
-| :--- | :--- | :--- |
-| **接口与驱动** | USB HID，免装驱动，即插即用 | USB 串口（CP210x 驱动） |
-| **支持文件格式** | Intel HEX（`.hex/.ihx/.ehx`）和 S-record（`.mhx/.s19/.mot`） | 仅 S-record（`.mhx/.s19`） |
-| **支持芯片范围** | 内置 216 款 `FMC8FX` 型号表，放行 167 款，自动拦截不适用型号 | `MB95F636H/K`（已实测）、`MB95F634H/K`（表已对齐，待实测） |
-| **供电方式** | **固定受控 5V**（不支持 3.3V 切档） | 可选 5V / 3.3V |
-| **特色功能** | 烧录、独立擦除、仅校验、读回导出、链路恢复、电压监测 | 在线 / 离线烧录（支持脱机按盒子按键烧写） |
+在左侧 **设置 → 编程器配置 → 型号选择** 中切换为你正在使用的编程器，目前支持 **上海泽兆烧录器（Zeztek EasyProgramer）** 和 **F2MC-LINK 自制编程器**。
 
 ---
 
-### 1. F2MC-LINK 自制编程器（推荐）
+### 1. 上海泽兆烧录器（Zeztek EasyProgramer）
 
-对应开源项目 [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer)，插件已全面适配 **固件 v0.3.0 与硬件 v1.2**（旧版 v0.2.0 固件也能基础兼容，但不带电压监测功能），**无需单独安装官方上位机**。
+- **接口与支持**：USB 串口（CP210x 驱动），支持 `.mhx` / `.s19` 文件格式；支持在线 / 离线模式与 5V / 3.3V 供电；内置型号支持 `MB95F636H/K`（已真机验证）及 `MB95F634H/K`（型号表已对齐，待真机验证）。
+- **使用步骤**：
+  1. 确保工程编译输出为 **`.mhx` 或 `.s19`** 格式（不支持 Intel HEX）。
+  2. 插上烧录器 USB，**保持目标板断电**（由烧录器给目标板供电）。
+  3. 在 **设置 → 编程器配置** 选 `Zeztek`（串口默认自动检测，也可手动指定）。
+  4. 按 `F8` 或点击 **烧录**，等进度跑完即可。成功后弹窗会给出文件校验和，**直接对照盒子数码管显示的后 4 位**就能确认无误。
+- **使用提醒**：
+  - **驱动**：Windows 10/11 联网一般会自动装 CP210x 驱动；没识别时安装随盒子附带或 Silicon Labs 官网的 CP210x 驱动即可。
+  - **连续烧录必看**：每次烧录完准备烧下一片前，**请先把烧录器断电重新上电**（盒子固件以此区分新会话）；离线模式下也可脱离电脑直接按盒子上的编程键烧录。
+  - 烧录中途不要拔线或强行取消，避免盒子卡在异常状态。
+
+---
+
+### 2. F2MC-LINK 自制编程器
+
+对应开源项目 [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer)，通过 USB HID 免驱直连（**无需单独安装官方上位机**），已适配 **固件 v0.3.0 与硬件 v1.2**（旧版 v0.2.0 固件也能基础兼容，但不带电压监测功能）；支持 Intel HEX（`.hex/.ihx/.ehx`）与 S-record（`.mhx/.s19/.mot`）格式，固定受控 5V 供电。
 
 > 系统要求：USB HID 接口本身免驱，但本插件需要 VS Code `^1.123.0`（Windows 10/11、Linux 或 macOS；VS Code 已不再支持 Win7）。
 
@@ -153,20 +158,6 @@ flowchart LR
 
 ---
 
-### 2. 上海泽兆烧录器（Zeztek EasyProgramer）
-
-- **使用步骤**：
-  1. 确保工程编译输出为 **`.mhx` 或 `.s19`** 格式（泽兆不支持 Intel HEX）。
-  2. 插上烧录器 USB，**保持目标板断电**（由烧录器给目标板供电）。
-  3. 在 **设置 → 编程器配置** 选 `Zeztek`（可选离线/在线模式、5V/3.3V，串口默认自动检测）。
-  4. 按 `F8` 或点击 **烧录**，等进度跑完即可。成功后弹窗会给出文件校验和，**直接对照盒子数码管显示的后 4 位**就能确认无误。
-- **使用提醒**：
-  - **驱动**：Windows 10/11 联网一般会自动装 CP210x 驱动；没识别时安装随盒子附带或 Silicon Labs 官网的 CP210x 驱动即可。
-  - **连续烧录必看**：每次烧录完准备烧下一片前，**请先把烧录器断电重新上电**（盒子固件以此区分新会话）；离线模式下也可脱离电脑直接按盒子上的编程键烧录。
-  - 烧录中途不要拔线或强行取消，避免盒子卡在异常状态。
-
----
-
 <a id="roadmap"></a>
 
 ## 🗺️ 开发进度
@@ -219,28 +210,11 @@ vsce package --yarn   # 使用 npm 时改为 vsce package
 
 ## 👥 贡献者
 
-感谢以下小伙伴对本项目的贡献：
+感谢所有为本项目做出贡献的开发者：
 
-<div align="center">
-<table>
-  <tr>
-    <td align="center" width="160">
-      <a href="https://github.com/EPCN-fla">
-        <img src="https://github.com/EPCN-fla.png?size=100" width="72" height="72" alt="Fla1337" /><br />
-        <b>Fla1337</b>
-      </a><br />
-      <sub>项目作者 · 核心架构与 F2MC-LINK</sub>
-    </td>
-    <td align="center" width="160">
-      <a href="https://github.com/wwyr">
-        <img src="https://github.com/wwyr.png?size=100" width="72" height="72" alt="DestinyW" /><br />
-        <b>DestinyW</b>
-      </a><br />
-      <sub>构建修复 · 泽兆烧录器支持</sub>
-    </td>
-  </tr>
-</table>
-</div>
+<a href="https://github.com/EPCN-fla/F2MC-8FX-Workbench/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=EPCN-fla/F2MC-8FX-Workbench" alt="Contributors" />
+</a>
 
 ---
 
