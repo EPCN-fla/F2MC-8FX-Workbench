@@ -240,4 +240,92 @@ describe('f2mcLink/hidTransport', () => {
 		equal(fake.terminateCalls, 1, '重复 close 不得重复 terminate');
 		equal(transport.requiresReconnect(), true);
 	});
+
+	it('通道已 broken 或 closed 时，后续 dapTransfer 与 drain 立即拒绝且不向 worker 投递新消息', async () => {
+		const fake = new FakeWorker();
+		fake.onTransfer = () => undefined;
+		const transport = new HidTransport(CHANNEL, () => fake as unknown as HidWorkerHandle, { cancelTickMs: 10, closeTimeoutMs: 100 });
+		const client = new F2mcLinkClient(transport);
+
+		setTimeout(() => {
+			(fake as unknown as { emit: (e: string, m: unknown) => void }).emit('message', { id: 0, type: 'deviceError', message: 'unplugged' });
+		}, 10);
+		await rejects(client.ping(), (error: ProgError) => error.kind === 'transport');
+		equal(transport.requiresReconnect(), true);
+
+		const postedBefore = fake.posted.length;
+		await rejects(transport.dapTransfer(Buffer.from([0x80, Cmd.PING, 0, 0]), 100), (error: ProgError) => error.kind === 'transport' && error.preserveScene);
+		await rejects(transport.drain(50), (error: ProgError) => error.kind === 'transport' && error.preserveScene);
+		equal(fake.posted.length, postedBefore, '已失步通道绝不再向 worker 发送 transfer/read');
+		await transport.close();
+	});
+
+	it('发过 ABORT 但原传输仍超时无应答：锁死 requiresReconnect 并抛 timeout（不假装取消同步）', async () => {
+		const fake = new FakeWorker();
+		fake.handleAbortFrame = () => undefined; // 模拟固件未返回任何包
+		fake.onTransfer = () => undefined;
+		const token = { cancelled: false };
+		const transport = new HidTransport(CHANNEL, () => fake as unknown as HidWorkerHandle, { cancelTickMs: 5, closeTimeoutMs: 100 });
+		transport.setCancel(token);
+
+		setTimeout(() => {
+			token.cancelled = true;
+		}, 10);
+
+		await rejects(
+			transport.dapTransfer(Buffer.from([0x80, Cmd.ENTER_PGM, 0, 0]), 40),
+			(error: ProgError) => error.kind === 'timeout' && error.preserveScene
+		);
+		equal(fake.posted.filter(m => m.type === 'abort').length, 1);
+		equal(transport.requiresReconnect(), true, 'ABORT 后超时必须锁死通道禁止继续复用');
+		await transport.close();
+	});
+
+	it('finishAbort 排空第二包时 worker 报传输错误：锁死通道并上报 transport 错误（不静默吞为 cancelled）', async () => {
+		const fake = new FakeWorker();
+		fake.handleAbortFrame = () => {
+			fake.emitFrame([0x80, 0x0B]); // 首包返回
+		};
+		const origPost = fake.postMessage.bind(fake);
+		fake.postMessage = message => {
+			if (message.type === 'read') {
+				fake.posted.push(message);
+				setImmediate(() => {
+					(fake as unknown as { emit: (e: string, m: unknown) => void }).emit('message', {
+						id: message.id,
+						type: 'error',
+						message: 'hid read broken'
+					});
+				});
+				return;
+			}
+			origPost(message);
+		};
+		const token = { cancelled: false };
+		const transport = new HidTransport(CHANNEL, () => fake as unknown as HidWorkerHandle, { cancelTickMs: 5, closeTimeoutMs: 100 });
+		transport.setCancel(token);
+		setTimeout(() => {
+			token.cancelled = true;
+		}, 10);
+
+		await rejects(
+			transport.dapTransfer(Buffer.from([0x80, Cmd.ENTER_PGM, 0, 0]), 200),
+			(error: ProgError) => error.kind === 'transport' && error.preserveScene
+		);
+		equal(transport.requiresReconnect(), true);
+		await transport.close();
+	});
+
+	it('进入 dapTransfer 前取消令牌已置位且属于可中断命令：直接抛 cancelled 且不发送 transfer', async () => {
+		const fake = new FakeWorker();
+		const transport = new HidTransport(CHANNEL, () => fake as unknown as HidWorkerHandle, { cancelTickMs: 10, closeTimeoutMs: 100 });
+		transport.setCancel({ cancelled: true });
+
+		await rejects(
+			transport.dapTransfer(Buffer.from([0x80, Cmd.ENTER_PGM, 0, 0]), 200),
+			(error: ProgError) => error.kind === 'cancelled'
+		);
+		equal(fake.posted.filter(m => m.type === 'transfer').length, 0, '提前取消的可中断命令不得发往设备');
+		await transport.close();
+	});
 });
