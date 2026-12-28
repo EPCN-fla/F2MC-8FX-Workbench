@@ -26,7 +26,7 @@ function parseLines(buf: Buffer): string[] {
 function hexRecordBytes(line: string): number[] {
 	equal(line[0], ':');
 	const bytes: number[] = [];
-	for (let i = 1; i < line.length; i += 2) bytes.push(Number.parseInt(line.slice(i, i + 2), 16));
+	for (let i = 1; i < line.length; i += 2) {bytes.push(Number.parseInt(line.slice(i, i + 2), 16));}
 	const count = bytes[0];
 	equal(bytes.length, count + 5, 'HEX 字节计数与行长一致');
 	equal(
@@ -40,7 +40,7 @@ function hexRecordBytes(line: string): number[] {
 function srecRecordBytes(line: string): number[] {
 	ok(line.startsWith('S1'), '导出 S-record 数据记录统一使用 S1');
 	const bytes: number[] = [];
-	for (let i = 2; i < line.length; i += 2) bytes.push(Number.parseInt(line.slice(i, i + 2), 16));
+	for (let i = 2; i < line.length; i += 2) {bytes.push(Number.parseInt(line.slice(i, i + 2), 16));}
 	const count = bytes[0];
 	equal(bytes.length, count + 1, 'SREC 字节计数与行长一致');
 	equal(
@@ -75,9 +75,9 @@ describe('f2mcLink/readout 导出编码', () => {
 			equal(b[3], 0x00, '不出现扩展地址记录');
 			ok(b[0] <= 16, '单条记录数据长度 ≤16B');
 			const a = (b[1] << 8) | b[2];
-			for (let i = 0; i < b[0]; i++) hexAddrs.add(a + i);
+			for (let i = 0; i < b[0]; i++) {hexAddrs.add(a + i);}
 		}
-		for (let a = 0xFFBB; a <= 0xFFBF; a++) ok(hexAddrs.has(a), `Full 包含 NVR 地址 0x${a.toString(16)}`);
+		for (let a = 0xFFBB; a <= 0xFFBF; a++) {ok(hexAddrs.has(a), `Full 包含 NVR 地址 0x${a.toString(16)}`);}
 		ok(hexAddrs.has(0xFFFC));
 
 		const sLines = parseLines(r.encode(ReadMode.Full, ReadFormat.SRecord));
@@ -88,7 +88,7 @@ describe('f2mcLink/readout 导出编码', () => {
 			const b = srecRecordBytes(l);
 			const a = (b[1] << 8) | b[2];
 			const dataLen = b[0] - 3;
-			for (let i = 0; i < dataLen; i++) sAddrs.add(a + i);
+			for (let i = 0; i < dataLen; i++) {sAddrs.add(a + i);}
 		}
 		ok(sAddrs.has(0xFFBB) && sAddrs.has(0xFFFC));
 	});
@@ -103,7 +103,7 @@ describe('f2mcLink/readout 导出编码', () => {
 		for (const l of hexLines.slice(0, -1)) {
 			const b = hexRecordBytes(l);
 			const a = (b[1] << 8) | b[2];
-			for (let i = 0; i < b[0]; i++) exported.set(a + i, b[4 + i]);
+			for (let i = 0; i < b[0]; i++) {exported.set(a + i, b[4 + i]);}
 		}
 		// 期望保留的字节数：0xFFB0~0xFFBA(11B) + 0xFFC0~0xFFFB(60B) + 0xFFFD~0xFFFF(3B) = 74B
 		equal(exported.size, 74);
@@ -118,7 +118,7 @@ describe('f2mcLink/readout 导出编码', () => {
 			const b = srecRecordBytes(l);
 			const a = (b[1] << 8) | b[2];
 			const dl = b[0] - 3;
-			for (let i = 0; i < dl; i++) sExported.set(a + i, b[3 + i]);
+			for (let i = 0; i < dl; i++) {sExported.set(a + i, b[3 + i]);}
 		}
 		equal(sExported.size, 74);
 		for (const [addr, byte] of sExported) {

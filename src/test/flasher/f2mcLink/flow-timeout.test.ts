@@ -252,7 +252,7 @@ describe('f2mcLink/flow 超时与 EntryRetry 纪律', () => {
 			makeImage(32),
 			{ writeSecure: true, resetAfter: false },
 			e => {
-				if (e.type === 'log') logs.push(e.message);
+				if (e.type === 'log') {logs.push(e.message);}
 			},
 			noCancel()
 		);
@@ -269,7 +269,7 @@ describe('f2mcLink/flow 超时与 EntryRetry 纪律', () => {
 			makeImage(32),
 			{ writeSecure: false, resetAfter: true },
 			e => {
-				if (e.type === 'log') logs2.push(e.message);
+				if (e.type === 'log') {logs2.push(e.message);}
 			},
 			noCancel()
 		);

@@ -97,7 +97,7 @@ describe('f2mcLink/flow WritePermit 欠压单次授权', () => {
 
 		deepEqual(prompts, [3600]);
 		const userBegins = sim.frameLog.filter(f => {
-			if (f[1] !== Cmd.WRITE_BEGIN) return false;
+			if (f[1] !== Cmd.WRITE_BEGIN) {return false;}
 			const addr = (f[4] << 8) | f[5];
 			return addr >= 0x8000 && addr < 0xFF00;
 		});

@@ -64,7 +64,7 @@ describe('f2mcLink/flow CR 校准保护与单次整擦', () => {
 			makeImage(),
 			OPTS,
 			e => {
-				if (e.type === 'log') logs.push(e.message);
+				if (e.type === 'log') {logs.push(e.message);}
 			},
 			noCancel()
 		);
@@ -159,7 +159,7 @@ describe('f2mcLink/flow CR 校准保护与单次整擦', () => {
 			makeImage(),
 			OPTS,
 			e => {
-				if (e.type === 'stage' && e.stage === 'erase') eraseStages++;
+				if (e.type === 'stage' && e.stage === 'erase') {eraseStages++;}
 			},
 			noCancel()
 		);
