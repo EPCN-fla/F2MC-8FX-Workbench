@@ -215,4 +215,54 @@ describe('f2mcLink/flow CR 校准保护与单次整擦', () => {
 		);
 		equal(sim.eraseCount, 1);
 	});
+
+	it('物理整片擦除期间用户点击取消：仍须先完成 CR 校准恢复与复验，再取消且绝不写入用户程序', async () => {
+		const cancel = noCancel();
+		class CancelDuringEraseSim extends SimProgrammer {
+			public override async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
+				if (request[1] === Cmd.ERASE) {
+					cancel.cancelled = true; // 模拟物理擦除执行期间用户点击取消
+				}
+				return super.dapTransfer(request, timeoutMs);
+			}
+		}
+		const sim = new CancelDuringEraseSim();
+		seedNvr(sim, [0x55, 0xA6, 0x39]);
+		const client = new F2mcLinkClient(sim);
+
+		await rejects(
+			program(client, makeImage(), OPTS, () => undefined, cancel),
+			(error: ProgError) => error.kind === 'cancelled'
+		);
+		equal(sim.eraseCount, 1);
+		deepEqual(getNvr(sim), [0x55, 0xA6, 0x39], '擦除期间取消绝不能跳过 CR 校准恢复，否则芯片校准变空白');
+		equal(sim.flash.get(0x8000), undefined, '校准恢复完成后应及时取消，不写入用户代码');
+	});
+
+	it('首次冷进入未锁但后续预读/二次冷启动异常报安全锁：直接中止且绝不丢弃备份盲目擦除', async () => {
+		class SecondEnterLockedSim extends SimProgrammer {
+			private enters = 0;
+			public override async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
+				if (request[1] === Cmd.ENTER_PGM) {
+					this.enters++;
+					if (this.enters === 2) {
+						this.frameLog.push(Buffer.from(request));
+						return Buffer.from([0x80, 0x02]); // SECURITY_LOCKED
+					}
+				}
+				return super.dapTransfer(request, timeoutMs);
+			}
+		}
+		const sim = new SecondEnterLockedSim();
+		seedNvr(sim);
+		sim.flash.set(0x8000, 0x44);
+		const client = new F2mcLinkClient(sim);
+
+		await rejects(
+			program(client, makeImage(), OPTS, () => undefined, noCancel()),
+			(error: ProgError) => error.kind === 'securityLocked'
+		);
+		equal(sim.eraseCount, 0, '非首次进入报锁属异常现场，绝不能盲目擦除');
+		equal(sim.flash.get(0x8000), 0x44);
+	});
 });

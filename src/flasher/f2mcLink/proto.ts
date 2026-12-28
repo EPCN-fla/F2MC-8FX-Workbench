@@ -69,6 +69,12 @@ export const WRITE_BLOCK_MAX = 512;
 /** 单块读上限（READ_BEGIN/DATA 一个事务的总数据量） */
 export const READ_BLOCK_MAX = 1024;
 
+function validateU8(name: string, value: number): void {
+	if (!Number.isInteger(value) || value < 0 || value > 0xFF) {
+		throw ProgError.badParam(`${name} ${value} 超出 8 位整数范围 0..=0xFF`);
+	}
+}
+
 function validateU16(name: string, value: number): void {
 	if (!Number.isInteger(value) || value < 0 || value > 0xFFFF) {
 		throw ProgError.badParam(`${name} ${value} 超出 16 位整数范围 0..=0xFFFF`);
@@ -150,6 +156,8 @@ export class F2mcLinkClient {
 
 	/** FLASH_INIT(0x05)：下载内嵌 DA 并切 500 Kbps（SYNCED/ERASED 可用），成功进入 RW_MODE；失败会话回 IDLE */
 	public async flashInit(xx: number, yy: number): Promise<void> {
+		validateU8('FLASH_INIT 参数 XX', xx);
+		validateU8('FLASH_INIT 参数 YY', yy);
 		await transact(this.transport, Cmd.FLASH_INIT, Buffer.from([xx, yy]), 0, Timeout.FLASH_INIT);
 	}
 
@@ -206,7 +214,7 @@ export class F2mcLinkClient {
 	/** 大块读（≤1024B，仅 RW_MODE）：READ_BEGIN → READ_DATA×N（固件在 BEGIN 时已完成 L2 读） */
 	public async readBlock(addr: number, len: number): Promise<Buffer> {
 		validateU16('读取起始地址', addr);
-		if (len === 0 || len > READ_BLOCK_MAX) {
+		if (!Number.isInteger(len) || len <= 0 || len > READ_BLOCK_MAX) {
 			throw ProgError.badParam(`readBlock 长度 ${len} 超出 1..=${READ_BLOCK_MAX}`);
 		}
 		if (addr + len > 0x10000) {
@@ -228,9 +236,7 @@ export class F2mcLinkClient {
 	/** CR_TRIM_WRITE(0x0B)：保留的协议命令（真机 DA 不实现 0x55 写而恒回 ACK_ERROR，校准回写请走 stageWrite+commitWrite） */
 	public async crTrimWrite(addr: number, data: number, allow = false): Promise<void> {
 		validateU16('CR 校准写地址', addr);
-		if (!Number.isInteger(data) || data < 0 || data > 0xFF) {
-			throw ProgError.badParam(`CR 校准数据 ${data} 超出字节范围`);
-		}
+		validateU8('CR 校准数据', data);
 		const payload = allow ? Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, data, ALLOW_SEVERE]) : Buffer.from([(addr >> 8) & 0xFF, addr & 0xFF, data]);
 		await transact(this.transport, Cmd.CR_TRIM_WRITE, payload, 0, Timeout.CR_TRIM_WRITE);
 	}
@@ -270,6 +276,8 @@ export class F2mcLinkClient {
 	/** DISCONNECT(0x11)：断开通知（熄 LED、复位 IDLE、清 erase 极值、复位 DA 默认）。关闭设备前且固件空闲同步时发送 */
 	public async disconnect(): Promise<void> {
 		await transact(this.transport, Cmd.DISCONNECT, Buffer.alloc(0), 0, Timeout.DISCONNECT);
+		// 固件 DISCONNECT 会复位 DA 匹配至默认，客户端同步复位 trimMask 防复用污染
+		this.trimMask = 0xFF;
 	}
 
 	/** ABORT(0x12)：显式中止请求（空闲时幂等回 OK；带外取消由传输层在可中断白名单内自动发送） */

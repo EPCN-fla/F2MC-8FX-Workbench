@@ -62,6 +62,10 @@ export async function enumerateHidChannels(): Promise<F2mcLinkChannelInfo[]> {
 				clearTimeout(guard);
 				reject(ProgError.transport(error.message));
 			});
+			worker.once('exit', code => {
+				clearTimeout(guard);
+				reject(ProgError.transport(`HID 枚举工作线程异常退出（code ${code}）`));
+			});
 			worker.once('message', (message: HidWorkerResponse) => {
 				clearTimeout(guard);
 				if (message.type === 'enumerateResult') {
@@ -126,7 +130,15 @@ export class HidTransport implements DapTransport {
 				this.failAll(ProgError.transport(`HID 工作线程意外退出（code ${code}）`));
 			}
 		});
-		this.ready = this.call({ type: 'open', path: channel.path }).then(() => undefined);
+		this.ready = this.call({ type: 'open', path: channel.path }).then(
+			() => undefined,
+			error => {
+				if (!this.closed) {
+					this.broken = true;
+				}
+				throw error;
+			}
+		);
 		// open 失败由首条命令的 await this.ready 上报；此处吞掉避免未捕获拒绝
 		this.ready.catch(() => undefined);
 	}
@@ -143,7 +155,16 @@ export class HidTransport implements DapTransport {
 		if (request.length > HID_PACKET_SIZE) {
 			throw ProgError.badParam(`DAP v1 请求包 ${request.length} > ${HID_PACKET_SIZE} 字节`);
 		}
+		if (this.requiresReconnect()) {
+			throw ProgError.transport('USB 传输已断开或失步，请重新连接。', true);
+		}
 		await this.ready;
+		if (this.requiresReconnect()) {
+			throw ProgError.transport('USB 传输已断开或失步，请重新连接。', true);
+		}
+		if (this.cancel?.cancelled && isInterruptibleDapRequest(request)) {
+			throw ProgError.cancelled();
+		}
 		this.aborted = false;
 		const checkAbort = (): void => {
 			if (!this.aborted && this.cancel?.cancelled && isInterruptibleDapRequest(request)) {
@@ -158,13 +179,17 @@ export class HidTransport implements DapTransport {
 		const cancelTimer = setInterval(checkAbort, this.cancelTickMs);
 		try {
 			const data = await this.call({ type: 'transfer', request: [...request], timeoutMs });
+			if (!data) {
+				if (this.aborted) {
+					// 已发送 ABORT 但等待原响应仍超时：队列可能残留双包，锁死会话禁止继续发送
+					this.broken = true;
+				}
+				throw ProgError.timeout();
+			}
 			if (this.aborted) {
 				// 官方 finish_abort：发过 ABORT 后固件会分别回“原命令响应”和“ABORT 的 OK”，
 				// 收到首包（无论 OK 还是 ABORTED）后必须再吸收一包，并统一返回 Cancelled。
 				await this.finishAbort();
-			}
-			if (!data) {
-				throw ProgError.timeout();
 			}
 			return Buffer.from(data);
 		} finally {
@@ -175,14 +200,24 @@ export class HidTransport implements DapTransport {
 	private async finishAbort(): Promise<never> {
 		try {
 			await this.drain(ABORT_DRAIN_MS);
-		} catch {
-			// 吸收失败（如设备已拔出）仍按取消返回；通道已 broken 由 requiresReconnect 保证不再复用
+		} catch (error) {
+			// 与官方 finish_abort 一致：排空第二包失败时不能假装队列已同步，锁定会话并上报传输错误
+			if (!this.closed) {
+				this.broken = true;
+			}
+			throw error instanceof ProgError ? error : ProgError.transport(String(error), true);
 		}
 		throw ProgError.cancelled();
 	}
 
 	public async drain(timeoutMs: number): Promise<Buffer | undefined> {
+		if (this.requiresReconnect()) {
+			throw ProgError.transport('USB 传输已断开或失步，请重新连接。', true);
+		}
 		await this.ready;
+		if (this.requiresReconnect()) {
+			throw ProgError.transport('USB 传输已断开或失步，请重新连接。', true);
+		}
 		const data = await this.call({ type: 'read', timeoutMs });
 		return data ? Buffer.from(data) : undefined;
 	}
@@ -248,7 +283,10 @@ export class HidTransport implements DapTransport {
 		}
 		this.calls.delete(message.id);
 		if (message.type === 'error') {
-			pending.reject(ProgError.transport(message.message));
+			if (!this.closed) {
+				this.broken = true;
+			}
+			pending.reject(ProgError.transport(message.message, true));
 		} else if (message.type === 'result') {
 			pending.resolve(message.data);
 		} else {

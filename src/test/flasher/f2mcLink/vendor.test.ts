@@ -181,9 +181,25 @@ describe('f2mcLink/vendor transact v0.3.0 纪律', () => {
 			const lo = mv & 0xFF;
 			const hi = (mv >> 8) & 0xFF;
 			const t = new ScriptedTransport(() => Buffer.from([0x80, 0x0D, lo, hi]));
-			await rejects(transact(t, Cmd.ERASE, Buffer.from([0, 0]), 0, 500), (error: ProgError) => error.kind === 'transport');
+			await rejects(
+				transact(t, Cmd.ERASE, Buffer.from([0, 0]), 0, 500),
+				(error: ProgError) => error.kind === 'transport' && error.preserveScene && error.message.includes('擦写结果未知，未重发')
+			);
 			equal(t.requests.length, 1);
 			equal(t.drainCalls, 1);
+		}
+	});
+
+	it('擦写四命令收到短包或错帧头响应时同样标记 preserveScene 且不重发', async () => {
+		for (const cmd of [Cmd.ERASE, Cmd.WRITE_COMMIT, Cmd.WRITE_SECURE, Cmd.CR_TRIM_WRITE]) {
+			for (const badResp of [Buffer.from([0x80]), Buffer.from([0x81, 0x00])]) {
+				const t = new ScriptedTransport(() => badResp);
+				await rejects(
+					transact(t, cmd, Buffer.alloc(0), 0, 500),
+					(error: ProgError) => error.kind === 'transport' && error.preserveScene && error.message.includes('擦写结果未知，未重发')
+				);
+				equal(t.requests.length, 1);
+			}
 		}
 	});
 });

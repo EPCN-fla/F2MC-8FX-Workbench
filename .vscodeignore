@@ -6,6 +6,8 @@ src
 test
 toolchain
 .gitignore
+.gitattributes
+.editorconfig
 .yarnrc
 
 **/tsconfig.json
@@ -18,5 +20,26 @@ esbuild.js
 **/test/**
 **/yarn.lock
 **/package-lock.json
+
+# 裁剪 node_modules 中非运行时文件（C/C++ 编译源码、头文件、文档、类型声明、CLI 脚手架）
+node_modules/node-addon-api/**
+node_modules/**/node_modules/node-addon-api/**
+node_modules/node-hid/hidapi/**
+node_modules/node-hid/src/**
+node_modules/@serialport/bindings-cpp/src/**
+node_modules/**/binding.gyp
+node_modules/**/*.d.ts
+node_modules/**/*.md
+node_modules/**/CODE_OF_CONDUCT*
+node_modules/**/.releaserc
+node_modules/**/.bin/**
+node_modules/pkg-prebuilds/bin/**
+
+# 裁剪 VS Code (^1.123.0) 不支持的 Android 与 32 位平台预编译二进制
+node_modules/@serialport/bindings-cpp/prebuilds/android-*/**
+node_modules/@serialport/bindings-cpp/prebuilds/linux-arm/**
+node_modules/@serialport/bindings-cpp/prebuilds/win32-ia32/**
+node_modules/node-hid/prebuilds/*-linux-arm/**
+node_modules/node-hid/prebuilds/*-win32-ia32/**
 
 *.vsix

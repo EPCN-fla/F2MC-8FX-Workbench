@@ -47,8 +47,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	];
 	context.subscriptions.push(...statusBarItems);
 
-	// 状态栏执行动画：命令运行期间图标旋转，结束后恢复原图标
+	// 状态栏执行动画：命令运行期间图标旋转，引用计数保证并发重复触发不会过早停止旋转
 	const statusBarIdleText = new Map<string, string>();
+	const statusBarSpinCount = new Map<string, number>();
 	for (const item of statusBarItems) {
 		const command = item.command;
 		if (typeof command === 'string') {
@@ -62,12 +63,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			await run();
 			return;
 		}
-		const label = idleText.replace(/^\S+\s+/, '');
-		item.text = `$(sync~spin) ${label}`;
+		const count = (statusBarSpinCount.get(command) ?? 0) + 1;
+		statusBarSpinCount.set(command, count);
+		if (count === 1) {
+			const label = idleText.replace(/^\S+\s+/, '');
+			item.text = `$(sync~spin) ${label}`;
+		}
 		try {
 			await run();
 		} finally {
-			item.text = idleText;
+			const remaining = (statusBarSpinCount.get(command) ?? 1) - 1;
+			if (remaining <= 0) {
+				statusBarSpinCount.delete(command);
+				item.text = idleText;
+			} else {
+				statusBarSpinCount.set(command, remaining);
+			}
 		}
 	}
 	const chips = await loadChipCatalog(context.extensionPath);
@@ -82,9 +93,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			void vscode.window.showErrorMessage(`保存 F2MC-8FX 工程索引失败：${message}`);
 		}
 	}));
+	async function syncProgrammerContext(): Promise<void> {
+		await vscode.commands.executeCommand('setContext', IS_F2MC_LINK_CONTEXT, getProgrammerSettings().programmerType === 'f2mcLink');
+	}
+
 	context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
 		if (event.affectsConfiguration('f2mc-8fx-workbench')) {
 			settingsTreeProvider.refresh();
+			void syncProgrammerContext();
 		}
 	}));
 
@@ -93,7 +109,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		treeProvider.setProject(config);
 		settingsTreeProvider.setProject(config);
 		await vscode.commands.executeCommand('setContext', PROJECT_CONTEXT, Boolean(config));
-		await vscode.commands.executeCommand('setContext', IS_F2MC_LINK_CONTEXT, getProgrammerSettings().programmerType === 'f2mcLink');
+		await syncProgrammerContext();
 		for (const item of statusBarItems) {
 			if (config) {
 				item.show();

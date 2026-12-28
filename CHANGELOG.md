@@ -8,7 +8,7 @@ All notable version changes will be recorded in this file.
 
 ### [v0.2.2]
 
-本版本重点将 F2MC-LINK 支持从旧版 v0.2.0 协议快照全面适配到 [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer) **固件 v0.3.0 / 硬件 v1.2**，并对齐官方 Studio 0.3.0 的安全规则。建议按模块原子提交审阅。
+本版本重点将 F2MC-LINK 支持从旧版 v0.2.0 协议快照全面适配到 [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer) **固件 v0.3.0 / 硬件 v1.2**，并对齐官方 Studio 0.3.0 的安全规则。
 
 **适配修复（安全与正确性）**:
   - 芯片映射：改为解析 `res/896.csv` 第 40 列全部 `RC` 物理段计算 `isValidAddr`/`flashBytes`/区间描述，废弃固定 `0x1000` 下 bank 假设（修正 40 款 `0xB000` 低段型号漏烧 4KB 却报成功、81 款多认空洞、40 款连续映射容量虚报等问题）
@@ -25,7 +25,7 @@ All notable version changes will be recorded in this file.
   - 命令面板新增 4 个 F2MC-LINK 专属命令（切到 F2MC-LINK 时可见）：仅校验目标（不擦除）、读取并导出备份、链路恢复 (recover)、查询 5V_OUT 电压与擦除压降
 
 **优化与杂项**:
-  - 编程器持久化设置读取时做类型与枚举校验，脏数据逐字段安全回退
+  - 编程器持久化设置读取时做类型与枚举校验，脏数据逐字段安全回退；全部烧录器命令串行互斥执行，避免重复快捷键触发并发会话冲突
   - 单独擦除在 F2MC-LINK 下无需先导入工程（按工程 `cpuName` 或弹窗手选允许型号严格校验）
   - 修复 F7/F8/F9 快捷键因 `when` 引用从未设置的 context 而失效的问题（改用 `fla1337.f2mc_workbench.projectActived`）
   - 新增 `npm run test:unit` 脚本；离线模拟器 `SimProgrammer` 升级为 v0.3.0 行为模型，单测扩充至覆盖校准、欠压、超时、取消、映射、解析与导出编码等场景

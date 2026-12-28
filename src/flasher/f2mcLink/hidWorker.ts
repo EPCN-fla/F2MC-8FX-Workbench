@@ -43,6 +43,7 @@ export type HidWorkerResponse =
 let device: HID | undefined;
 const responses: Buffer[] = [];
 let waiter: ((data: Buffer | undefined) => void) | undefined;
+let closing = false;
 let operationChain: Promise<void> = Promise.resolve();
 
 function post(message: HidWorkerResponse): void {
@@ -111,6 +112,9 @@ function enumerateChannels(): Array<{ path: string; product: string; serial: str
 function openDevice(path: string): void {
 	const opened = new HID(path);
 	opened.on('data', (data: Buffer) => {
+		if (closing) {
+			return;
+		}
 		if (waiter) {
 			settleWaiter(Buffer.from(data));
 		} else {
@@ -127,6 +131,10 @@ function openDevice(path: string): void {
 
 async function runSerialOperation(msg: HidWorkerRequest): Promise<void> {
 	try {
+		if (closing && msg.type !== 'close') {
+			post({ id: msg.id, type: 'error', message: '传输已关闭' });
+			return;
+		}
 		switch (msg.type) {
 			case 'enumerate':
 				post({ id: msg.id, type: 'enumerateResult', channels: enumerateChannels() });
@@ -147,7 +155,7 @@ async function runSerialOperation(msg: HidWorkerRequest): Promise<void> {
 				break;
 			}
 			case 'close':
-				// 先唤醒可能仍在等待的读，再关闭 HID 句柄（仅在本线程内串行执行）
+				// 确保任何残余等待已唤醒后关闭原生 HID 句柄（串行链收尾）
 				settleWaiter(undefined);
 				if (device) {
 					try {
@@ -170,6 +178,9 @@ async function runSerialOperation(msg: HidWorkerRequest): Promise<void> {
 
 parentPort?.on('message', (message: HidWorkerRequest) => {
 	if (message.type === 'abort') {
+		if (closing) {
+			return;
+		}
 		// 带外中止：立即写入，不排进 operationChain 等当前 transfer 结束
 		try {
 			writeFrame(ABORT_FRAME);
@@ -177,6 +188,11 @@ parentPort?.on('message', (message: HidWorkerRequest) => {
 			// 设备已断开时 ABORT 发送失败，忽略
 		}
 		return;
+	}
+	if (message.type === 'close') {
+		// 立即置关闭标志并唤醒可能正阻塞在 nextResponse 的读等待，避免 close 被长 transfer 卡死到 terminate 超时
+		closing = true;
+		settleWaiter(undefined);
 	}
 	const msg: HidWorkerRequest = message;
 	operationChain = operationChain.then(() => runSerialOperation(msg)).catch(() => undefined);

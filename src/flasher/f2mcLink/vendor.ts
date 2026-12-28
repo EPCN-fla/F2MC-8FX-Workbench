@@ -192,6 +192,8 @@ async function tryOnce(transport: DapTransport, request: Buffer, expectLen: numb
 	const id = request[1];
 	const cmdLabel = CMD_NAMES[id] ?? `VENDOR`;
 	const hexId = id.toString(16).toUpperCase().padStart(2, '0');
+	const preserveUnknownWrite = WRITE_UNKNOWN_RESULT_CMDS.has(id);
+	const warning = preserveUnknownWrite ? '擦写结果未知，未重发。' : '';
 
 	let response: Buffer;
 	try {
@@ -202,18 +204,20 @@ async function tryOnce(transport: DapTransport, request: Buffer, expectLen: numb
 		}
 		const reason = caught instanceof Error ? caught.message : String(caught);
 		const baseReason = reason.replace(/^传输错误：/, '');
-		const warning = WRITE_UNKNOWN_RESULT_CMDS.has(id) ? '擦写结果未知，未重发。' : '';
 		throw ProgError.transport(
 			`${cmdLabel} (0x${hexId}): ${warning}${baseReason}`,
-			WRITE_UNKNOWN_RESULT_CMDS.has(id) || (caught instanceof ProgError && caught.preserveScene)
+			preserveUnknownWrite || (caught instanceof ProgError && caught.preserveScene)
 		);
 	}
 
 	if (response.length < 2) {
-		throw ProgError.transport(`${cmdLabel} (0x${hexId}): 响应过短（${response.length} 字节）`);
+		throw ProgError.transport(`${cmdLabel} (0x${hexId}): ${warning}响应过短（${response.length} 字节）`, preserveUnknownWrite);
 	}
 	if (response[0] !== ID_DAP_VENDOR0) {
-		throw ProgError.transport(`${cmdLabel} (0x${hexId}): 响应首字节 0x${response[0].toString(16).toUpperCase().padStart(2, '0')} ≠ 0x80`);
+		throw ProgError.transport(
+			`${cmdLabel} (0x${hexId}): ${warning}响应首字节 0x${response[0].toString(16).toUpperCase().padStart(2, '0')} ≠ 0x80`,
+			preserveUnknownWrite
+		);
 	}
 
 	const status = response[1];
@@ -231,7 +235,7 @@ async function tryOnce(transport: DapTransport, request: Buffer, expectLen: numb
 				throw ProgError.lowVoltage(mv);
 			}
 		}
-		throw ProgError.transport(`${cmdLabel}: 严重欠压响应缺失或电压无效（非 3500–3799 mV）`);
+		throw ProgError.transport(`${cmdLabel}: ${warning}严重欠压响应缺失或电压无效（非 3500–3799 mV）`, preserveUnknownWrite);
 	}
 	if (status !== StatusCode.OK) {
 		throw ProgError.deviceStatus(status);
@@ -240,7 +244,7 @@ async function tryOnce(transport: DapTransport, request: Buffer, expectLen: numb
 	const data = response.subarray(2);
 	if (expectLen !== undefined) {
 		if (data.length < expectLen) {
-			throw ProgError.transport(`${cmdLabel}: 响应数据 ${data.length} < 期望 ${expectLen}`);
+			throw ProgError.transport(`${cmdLabel}: ${warning}响应数据 ${data.length} < 期望 ${expectLen}`, preserveUnknownWrite);
 		}
 		// 真机 HID 报告恒为 64B 补零，故按期望语义长度截取前 N 字节（与官方 expect_len 截断一致）
 		return Buffer.from(data.subarray(0, expectLen));

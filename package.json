@@ -164,20 +164,20 @@
     },
     "keybindings": [
       {
-		"command": "f2mc_workbench.project.build",
-		"key": "f7",
-		"when": "fla1337.f2mc_workbench.projectActived"
-	  },
+        "command": "f2mc_workbench.project.build",
+        "key": "f7",
+        "when": "fla1337.f2mc_workbench.projectActived"
+      },
       {
-		"command": "f2mc_workbench.project.download",
-		"key": "f8",
-		"when": "fla1337.f2mc_workbench.projectActived"
-	  },
+        "command": "f2mc_workbench.project.download",
+        "key": "f8",
+        "when": "fla1337.f2mc_workbench.projectActived"
+      },
       {
-		"command": "f2mc_workbench.project.erase",
-		"key": "f9",
-		"when": "fla1337.f2mc_workbench.projectActived"
-	  }
+        "command": "f2mc_workbench.project.erase",
+        "key": "f9",
+        "when": "fla1337.f2mc_workbench.projectActived"
+      }
     ],
     "menus": {
       "commandPalette": [
@@ -435,7 +435,7 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run package",
+    "vscode:prepublish": "tsc --noEmit -p ./ && node esbuild.js --production",
     "package": "tsc --noEmit -p ./ && node esbuild.js --production",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",

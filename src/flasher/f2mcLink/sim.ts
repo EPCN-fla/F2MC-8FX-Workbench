@@ -516,12 +516,15 @@ export class SimProgrammer implements DapTransport {
 						st = StatusCode.SECURITY_LOCKED;
 						break;
 					}
-					// 擦除末帧期间采样极值与结束判定（pwr_monitor_stop）
+					// 擦除末帧期间采样极值与结束判定（pwr_monitor_stop：max 超窗同样报 PWR_FAULT）
 					const sampleMin = this.eraseSampleMinMv ?? this.vccMv();
 					const sampleMax = this.vccMv() === PWR_ADC_ERROR_MV ? 5000 : this.vccMv();
 					this.eraseMinMv = Math.min(sampleMin, sampleMax);
 					this.eraseMaxMv = Math.max(sampleMin, sampleMax);
-					st = this.writeVoltage(op, this.postWriteVoltageMv ?? sampleMin);
+					st =
+						this.eraseMaxMv < 3500 || this.eraseMaxMv > 5500
+							? StatusCode.PWR_FAULT
+							: this.writeVoltage(op, this.postWriteVoltageMv ?? sampleMin);
 					break;
 				}
 				case Cmd.WRITE_COMMIT: {

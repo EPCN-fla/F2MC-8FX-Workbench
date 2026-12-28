@@ -300,4 +300,22 @@ describe('f2mcLink/vendor+proto', () => {
 		await rejects(client.setChip(''), (error: ProgError) => error.kind === 'badParam');
 		equal(sim.frameLog.length, countBefore);
 	});
+
+	it('readBlock/flashInit 拦截负数、NaN 与小数等非法参数，disconnect 同步复位 trimMask', async () => {
+		const sim = new SimProgrammer();
+		const client = new F2mcLinkClient(sim);
+		await client.setChip('MB95F636H');
+		equal(client.trimMask, 0x1F);
+
+		const before = sim.frameLog.length;
+		await rejects(client.readBlock(0x8000, -1), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.readBlock(0x8000, Number.NaN), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.readBlock(0x8000, 4.5), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.flashInit(-1, 0x7C), (error: ProgError) => error.kind === 'badParam');
+		await rejects(client.flashInit(0x02, 256), (error: ProgError) => error.kind === 'badParam');
+		equal(sim.frameLog.length, before, '非法参数不得向总线发帧');
+
+		await client.disconnect();
+		equal(client.trimMask, 0xFF, 'DISCONNECT 后 trimMask 应随固件 DA 复位回默认值');
+	});
 });
