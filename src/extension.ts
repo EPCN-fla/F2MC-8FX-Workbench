@@ -5,6 +5,7 @@ import { SerialPort } from 'serialport';
 
 import { BuilderOptionsWebview } from './build/builderOptionsWebview';
 import { runProjectTask } from './build/buildRunner';
+import { runFlashErase } from './flasher/flasherService';
 import { applyChipToProjectFiles } from './project/chipProjectWriter';
 import { findChipByModel, getChipCategories, loadChipCatalog } from './project/chipCatalog';
 import type { F2mcChipInfo } from './project/chipCatalog';
@@ -175,7 +176,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			await withStatusBarSpin('f2mc_workbench.project.clean', () => runProjectCommand(treeProvider, loadCurrentProject, outputChannel, context.extensionPath, 'clean', node));
 		}),
 		vscode.commands.registerCommand('f2mc_workbench.project.erase', async () => {
-			await withStatusBarSpin('f2mc_workbench.project.erase', () => runProjectCommand(treeProvider, loadCurrentProject, outputChannel, context.extensionPath, 'erase'));
+			// F2MC-LINK 擦除无需强制导入工程（内部按工程 cpuName 或手选型号严格校验），泽兆维持原工程入口
+			if (getProgrammerSettings().programmerType === 'f2mcLink') {
+				const cfg = treeProvider.getProjectConfig();
+				const active = cfg ? (cfg.projects.find(p => p.isActive) ?? cfg.projects[0]) : undefined;
+				await withStatusBarSpin('f2mc_workbench.project.erase', () => runFlashErase(outputChannel, active?.cpuName, context.extensionPath));
+			} else {
+				await withStatusBarSpin('f2mc_workbench.project.erase', () => runProjectCommand(treeProvider, loadCurrentProject, outputChannel, context.extensionPath, 'erase'));
+			}
 		}),
 		vscode.commands.registerCommand('f2mc_workbench.project.download', async () => {
 			await withStatusBarSpin('f2mc_workbench.project.download', () => runProjectCommand(treeProvider, loadCurrentProject, outputChannel, context.extensionPath, 'download'));

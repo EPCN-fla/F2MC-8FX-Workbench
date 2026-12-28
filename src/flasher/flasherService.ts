@@ -16,9 +16,9 @@ export async function runFlashDownload(layout: BuildLayout | undefined, outputCh
 	await runZeztekDownload(layout, outputChannel);
 }
 
-export async function runFlashErase(outputChannel: vscode.OutputChannel): Promise<void> {
+export async function runFlashErase(outputChannel: vscode.OutputChannel, cpuName?: string, extensionPath?: string): Promise<void> {
 	if (getProgrammerSettings().programmerType === 'f2mcLink') {
-		await runF2mcLinkErase(outputChannel);
+		await runF2mcLinkErase(outputChannel, cpuName, extensionPath);
 		return;
 	}
 	void vscode.window.showWarningMessage('泽兆烧录器暂不支持单独擦除（烧录流程已包含自动擦除）。');
