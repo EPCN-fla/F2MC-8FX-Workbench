@@ -64,7 +64,7 @@ export async function runProjectTask(
 	}
 
 	if (kind === 'erase') {
-		await runFlashErase(outputChannel);
+		await runFlashErase(outputChannel, getActiveProject(config)?.cpuName, extensionPath);
 		return;
 	}
 

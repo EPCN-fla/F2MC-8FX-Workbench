@@ -296,7 +296,7 @@ export class F2mcSettingsTreeProvider implements vscode.TreeDataProvider<F2mcSet
 				icon: new vscode.ThemeIcon('plug'),
 				programmerKey: 'power',
 				description: isZezhao ? powerLabel : '5V（固定）',
-				tooltip: isZezhao ? `目标电压: ${powerLabel}` : '目标电压: F2MC-LINK 固定 5V 供电',
+				tooltip: isZezhao ? `目标电压: ${powerLabel}` : '目标电压: F2MC-LINK 固定受控 5V（USB 供电预算 500mA；不耐 5V 与需 10V RSTX 的系列禁用）',
 				command: isZezhao ? {
 					command: 'f2mc_workbench.settings.editProgrammerSetting',
 					title: '选择目标电压',
@@ -317,7 +317,7 @@ export class F2mcSettingsTreeProvider implements vscode.TreeDataProvider<F2mcSet
 					icon: new vscode.ThemeIcon('shield'),
 					programmerKey: 'secure',
 					description: secureOn ? '开启' : '关闭',
-					tooltip: `写安全位: ${secureOn ? '开启' : '关闭'}（烧录完成后写 0xFFFC=0x01，锁片后需整片擦除解锁）`,
+					tooltip: `写安全位: ${secureOn ? '开启' : '关闭'}（校验后写 0xFFFC=0x01 并 QUIT 生效；读取/校验遇锁停止，解锁需整片擦除且程序全丢）`,
 					command: {
 						command: 'f2mc_workbench.settings.editProgrammerSetting',
 						title: '设置写安全位',
@@ -329,7 +329,7 @@ export class F2mcSettingsTreeProvider implements vscode.TreeDataProvider<F2mcSet
 					icon: new vscode.ThemeIcon('refresh'),
 					programmerKey: 'reset',
 					description: resetOn ? '开启' : '关闭',
-					tooltip: `复位运行: ${resetOn ? '开启' : '关闭'}（烧录完成后断电重新上电运行；关闭则保持编程模式）`,
+					tooltip: `复位运行: ${resetOn ? '开启' : '关闭'}（开启：烧录后断电重上电运行用户程序；关闭：流程内保持会话，但操作结束插件仍断开并释放 USB）`,
 					command: {
 						command: 'f2mc_workbench.settings.editProgrammerSetting',
 						title: '设置复位运行',
