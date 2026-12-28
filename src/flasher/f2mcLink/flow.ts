@@ -239,6 +239,43 @@ export async function eraseChip(
 	onEvent({ type: 'stage', stage: 'done' });
 }
 
+
+/**
+ * 破坏性恢复（对齐官方 v0.3.0 flow.rs recover）：
+ * 单次整擦（含校准备份恢复/自洽检查）后，再做一次独立冷启动 ENTER_PGM + FLASH_INIT + verifyTrim 复验（不再擦除）。
+ * 注意：会清空用户程序且不恢复用户程序，仅验证链路握手、初始化与校准自洽。
+ */
+export async function recover(
+client: F2mcLinkClient,
+onEvent: (event: FlowEvent) => void,
+cancel: CancelToken,
+confirmLowVoltage?: (mv: number) => Promise<boolean>
+): Promise<FlowReport> {
+const t0 = Date.now();
+onEvent({ type: 'stage', stage: 'ping' });
+await client.ping();
+checkCancel(cancel);
+
+const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
+const permit = new WritePermit(confirmLowVoltage);
+const trim = await eraseChecked(client, onEvent, cancel, report, permit);
+
+onEvent({ type: 'log', message: '整片擦除已应答，断电重进复验（不再擦除）' });
+onEvent({ type: 'stage', stage: 'enterPgm' });
+const disabled: RetryBudget = { available: false };
+await entryEnter(client, disabled, onEvent, cancel);
+
+onEvent({ type: 'stage', stage: 'flashInit' });
+await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
+await verifyTrim(client, trim);
+checkCancel(cancel);
+onEvent({ type: 'log', message: '恢复复验通过：冷启动握手、初始化和校准读回正常（用户程序未恢复）' });
+
+onEvent({ type: 'stage', stage: 'done' });
+report.elapsedSecs = (Date.now() - t0) / 1000;
+return report;
+}
+
 /**
  * 仅校验（不擦除）：ENTER_PGM → FLASH_INIT（或复用干净 RW 会话）→ READ 逐字节比对（跳过 0xFFBB/BC/BD）。
  * 安全规则：目标已加安全锁时遇到 securityLocked 直接停止上报，绝不自动整片擦除解锁（通信协议约定 §7）。
