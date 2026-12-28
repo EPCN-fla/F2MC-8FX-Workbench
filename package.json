@@ -166,17 +166,17 @@
       {
 		"command": "f2mc_workbench.project.build",
 		"key": "f7",
-		"when": "f2mc_workbench.enabled"
+		"when": "fla1337.f2mc_workbench.projectActived"
 	  },
       {
 		"command": "f2mc_workbench.project.download",
 		"key": "f8",
-		"when": "f2mc_workbench.enabled"
+		"when": "fla1337.f2mc_workbench.projectActived"
 	  },
       {
 		"command": "f2mc_workbench.project.erase",
 		"key": "f9",
-		"when": "f2mc_workbench.enabled"
+		"when": "fla1337.f2mc_workbench.projectActived"
 	  }
     ],
     "menus": {
@@ -442,7 +442,8 @@
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
     "test": "vscode-test",
-    "test:flasher": "node --test \"dist/test/flasher/**/*.test.js\""
+    "test:flasher": "node --test \"dist/test/flasher/**/*.test.js\"",
+    "test:unit": "npm run compile && npm run test:flasher"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
