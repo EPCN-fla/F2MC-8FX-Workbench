@@ -4,12 +4,14 @@
 // 分块 WRITE(≤512B，逐块 commit 前检查取消) → READ 逐字节校验(跳过 0xFFBB/BC/BD) → 校准只读复验 →
 // [WRITE_SECURE + QUIT] → [RESET_RUN]
 
+import type { ChipDef } from './chipdef';
 import { ProgError, StatusCode } from './errors';
 import type { HexImage } from './hexfile';
 import { CR_NVR_ADDRS, CR_RAM_ADDRS, FLASH_INIT_XX, FLASH_INIT_YY, VERIFY_SKIP } from './new8fx';
 import { F2mcLinkClient, formatPowerStatus, PowerGrade, READ_BLOCK_MAX, WRITE_BLOCK_MAX } from './proto';
+import { Readout } from './readout';
 
-export type FlowStage = 'ping' | 'enterPgm' | 'erase' | 'flashInit' | 'crTrim' | 'write' | 'verify' | 'secure' | 'done';
+export type FlowStage = 'ping' | 'enterPgm' | 'erase' | 'flashInit' | 'crTrim' | 'write' | 'verify' | 'read' | 'secure' | 'done';
 
 export const STAGE_LABELS: Record<FlowStage, string> = {
 	ping: '连接握手',
@@ -19,6 +21,7 @@ export const STAGE_LABELS: Record<FlowStage, string> = {
 	crTrim: 'CR 校准检查',
 	write: '写入',
 	verify: '校验',
+	read: '读取',
 	secure: '写入安全位',
 	done: '完成'
 };
@@ -234,6 +237,103 @@ export async function eraseChip(
 	const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
 	await eraseChecked(client, onEvent, cancel, report, permit);
 	onEvent({ type: 'stage', stage: 'done' });
+}
+
+/**
+ * 仅校验（不擦除）：ENTER_PGM → FLASH_INIT（或复用干净 RW 会话）→ READ 逐字节比对（跳过 0xFFBB/BC/BD）。
+ * 安全规则：目标已加安全锁时遇到 securityLocked 直接停止上报，绝不自动整片擦除解锁（通信协议约定 §7）。
+ * @returns 实际比对的数据字节数（含被跳过但计入进度的 3 字节口径，与 program 一致）
+ */
+export async function verifyOnly(client: F2mcLinkClient, image: HexImage, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<number> {
+	onEvent({ type: 'stage', stage: 'ping' });
+	await client.ping();
+	onEvent({ type: 'log', message: '仅校验模式：不会擦除或写入目标；目标加锁时将直接停止' });
+	checkCancel(cancel);
+
+	onEvent({ type: 'stage', stage: 'enterPgm' });
+	await sessionBeginRw(client, onEvent, cancel);
+
+	onEvent({ type: 'stage', stage: 'verify' });
+	const total = image.segments.reduce((sum, segment) => sum + segment.data.length, 0);
+	const verified = await verifyImage(client, image, total, onEvent, cancel);
+	onEvent({ type: 'log', message: '仅校验通过（未擦除）。同一打开会话内保持读写模式，可继续下一步操作' });
+	onEvent({ type: 'stage', stage: 'done' });
+	return verified;
+}
+
+/** 按所选型号真实 RC 区间读取全部 Flash（不读段间空洞），不擦除、遇安全锁即停 */
+export async function readFlash(client: F2mcLinkClient, chip: ChipDef, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<Readout> {
+	const segments = await readRanges(client, chip.ranges, onEvent, cancel);
+	return new Readout(segments.map(s => [s.start, s.data] as const));
+}
+
+/** 读取指定单段地址区间 [start, start+len)，范围越界在发帧前本地拒绝 */
+export async function readOut(client: F2mcLinkClient, start: number, len: number, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<Buffer> {
+	if (!Number.isInteger(start) || !Number.isInteger(len) || start < 0 || start > 0xFFFF || len <= 0 || len > 0x10000 - start) {
+		throw ProgError.badParam('读取范围无效');
+	}
+	const segments = await readRanges(client, [[start, start + len - 1]], onEvent, cancel);
+	return segments[0].data;
+}
+
+/**
+ * 到达 RW_MODE 的只读会话入口（官方 session_begin_rw）：
+ * 仅当 GET_STATE 为 state===3(RW_MODE) 且 last_err===0 时复用当前会话；否则冷启动 ENTER_PGM + FLASH_INIT。
+ * 注意不能用 QUIT 后的 SYNCED 当握手有效；遇安全锁由 ENTER_PGM 返回 securityLocked 直接向上抛。
+ */
+async function sessionBeginRw(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
+	const [state, lastErr] = await client.getState();
+	if (state === 3 && lastErr === 0) {
+		onEvent({ type: 'log', message: '编程器已在无错误的读写模式，直接复用会话' });
+		return;
+	}
+	const budget: RetryBudget = { available: true };
+	await entryEnter(client, budget, onEvent, cancel);
+	checkCancel(cancel);
+	onEvent({ type: 'stage', stage: 'flashInit' });
+	await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
+	checkCancel(cancel);
+}
+
+/** 按给定闭区间列表分段读取（段间空洞不读取），共享一次会话与累计进度 */
+async function readRanges(
+	client: F2mcLinkClient,
+	ranges: ReadonlyArray<readonly [number, number]>,
+	onEvent: (event: FlowEvent) => void,
+	cancel: CancelToken
+): Promise<Array<{ start: number; data: Buffer }>> {
+	const total = ranges.reduce((sum, [s, e]) => sum + (e - s + 1), 0);
+	if (total <= 0) {
+		throw ProgError.badParam('读取范围为空');
+	}
+	onEvent({ type: 'stage', stage: 'ping' });
+	await client.ping();
+	checkCancel(cancel);
+
+	onEvent({ type: 'stage', stage: 'enterPgm' });
+	await sessionBeginRw(client, onEvent, cancel);
+
+	onEvent({ type: 'stage', stage: 'read' });
+	let done = 0;
+	const out: Array<{ start: number; data: Buffer }> = [];
+	for (const [start, end] of ranges) {
+		const len = end - start + 1;
+		const chunks: Buffer[] = [];
+		let got = 0;
+		while (got < len) {
+			checkCancel(cancel);
+			const n = Math.min(len - got, READ_BLOCK_MAX);
+			chunks.push(await client.readBlock(start + got, n));
+			got += n;
+			done += n;
+			onEvent({ type: 'progress', stage: 'read', done, total });
+		}
+		out.push({ start, data: Buffer.concat(chunks) });
+	}
+	checkCancel(cancel);
+	onEvent({ type: 'log', message: '读取完成（未擦除）。同一打开会话内保持读写模式，可继续下一步操作' });
+	onEvent({ type: 'stage', stage: 'done' });
+	return out;
 }
 
 /** 镜像读回比对（跳过 0xFFBB/BC/BD 三个 CR 校准字节），返回校验字节数 */
