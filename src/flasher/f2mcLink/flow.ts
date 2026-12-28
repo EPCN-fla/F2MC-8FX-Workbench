@@ -51,7 +51,7 @@ export interface FlowReport {
 	elapsedSecs: number;
 }
 
-/** 取消令牌：置 cancelled=true 后流程在下一个检查点抛 cancelled；HID 传输层在等待期间据其发 ABORT */
+/** 取消令牌：置 cancelled=true 后流程在安全检查点抛 cancelled；HID 传输层仅对 ENTER_PGM/RESET_RUN/SET_POWER 发带外 ABORT */
 export interface CancelToken {
 	cancelled: boolean;
 }
@@ -192,15 +192,19 @@ export async function program(
 
 	if (opts.writeSecure) {
 		onEvent({ type: 'stage', stage: 'secure' });
+		checkCancel(cancel);
 		await permit.submit(allow => client.secureWithPermission(allow), onEvent, cancel);
 		await client.quit();
-		onEvent({ type: 'log', message: '已写入安全位 0xFFFC=0x01（断电复位后生效）' });
+		onEvent({ type: 'log', message: '已设置 Flash 读保护（0xFFFC=0x01），已发送 QUIT' });
 	}
 
 	if (opts.resetAfter) {
+		checkCancel(cancel);
 		await resetRunGraceful(client, onEvent);
+	} else if (opts.writeSecure) {
+		onEvent({ type: 'log', message: '读保护已生效，读写会话已结束，未执行复位' });
 	} else {
-		onEvent({ type: 'log', message: '保持编程模式：可连续执行烧录/校验/读取' });
+		onEvent({ type: 'log', message: '保持编程模式：可在同一打开会话内连续执行烧录/校验/读取' });
 	}
 
 	onEvent({ type: 'stage', stage: 'done' });
@@ -238,6 +242,7 @@ async function verifyImage(client: F2mcLinkClient, image: HexImage, total: numbe
 	for (const segment of image.segments) {
 		let offset = 0;
 		while (offset < segment.data.length) {
+			checkCancel(cancel);
 			const count = Math.min(segment.data.length - offset, READ_BLOCK_MAX);
 			const addr = segment.start + offset;
 			const read = await client.readBlock(addr, count);
@@ -249,8 +254,7 @@ async function verifyImage(client: F2mcLinkClient, image: HexImage, total: numbe
 				const want = segment.data[offset + i];
 				const got = read[i];
 				if (want !== got) {
-					const hex = (value: number): string => `0x${value.toString(16).toUpperCase().padStart(2, '0')}`;
-					throw ProgError.transport(`校验失败 @0x${absolute.toString(16).toUpperCase().padStart(4, '0')}：写入 ${hex(want)}，读回 ${hex(got)}`);
+					throw ProgError.verifyMismatch(absolute, want, got);
 				}
 			}
 			offset += count;
@@ -274,22 +278,72 @@ interface RetryBudget {
 	available: boolean;
 }
 
-/** 冷启动进入编程模式入口（超时重试与断电确认策略统一在此收口） */
+function isTargetTimeout(error: unknown): boolean {
+	return error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.TIMEOUT;
+}
+
+/**
+ * 冷启动进入与 EntryRetry 规则（官方 flow.rs EntryRetry）：
+ * - 只有固件明确回包 deviceStatus(TIMEOUT)（能确认上条命令已结束）且本次 enterPgm 耗时 ≥10s，才允许重进一次；
+ * - USB 等待超时（固件可能仍在执行）绝不重进；重进前先 GET_POWER 确认目标已断电（grade===Off），防外部回灌；
+ * - 预算对象 budget 在 eraseChecked 的两次冷启动间共享，一旦用过一次重试即置 available=false。
+ */
 async function entryEnter(client: F2mcLinkClient, budget: RetryBudget, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
-	void budget;
-	void onEvent;
 	checkCancel(cancel);
+	const t0 = Date.now();
+	let firstErr: unknown;
 	try {
 		await client.enterPgm();
+		return;
 	} catch (error) {
-		if (error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.TIMEOUT) {
-			throw ProgError.transport('进入编程模式超时：目标未就绪（放电/上电/握手超限）。若目标板有外部供电请先断开；大电容板请人工断电后重试');
-		}
-		if (error instanceof ProgError && error.kind === 'timeout') {
-			throw ProgError.transport('USB 等待进入编程模式超时，未再发送新命令。请确认目标不忙后重新连接编程器，勿拔 USB', true);
-		}
-		throw error;
+		firstErr = error;
 	}
+	const waitedMs = Date.now() - t0;
+
+	if (budget.available && isTargetTimeout(firstErr) && waitedMs >= 10_000) {
+		budget.available = false;
+		checkCancel(cancel);
+		onEvent({ type: 'warn', message: '进入编程模式超时，确认目标断电后自动冷启动重进一次（重进不擦除）' });
+		await sleep(300);
+		checkCancel(cancel);
+		await checkRetryPower(client);
+		checkCancel(cancel);
+		try {
+			await client.enterPgm();
+			return;
+		} catch (retryErr) {
+			throw mapEnterError(retryErr, onEvent);
+		}
+	}
+
+	throw mapEnterError(firstErr, onEvent);
+}
+
+async function checkRetryPower(client: F2mcLinkClient): Promise<void> {
+	if (!client.supportsPowerStatus()) {
+		throw ProgError.transport('进入编程模式超时，旧固件不支持 GET_POWER，无法确认断电状态，未自动重试');
+	}
+	const power = await client.getPower();
+	if (power.grade !== PowerGrade.Off) {
+		throw ProgError.transport(`无法确认目标已断电（${formatPowerStatus(power)}），请检查外部供电/回灌路径，未自动重试`);
+	}
+}
+
+function mapEnterError(error: unknown, onEvent: (event: FlowEvent) => void): ProgError {
+	if (isTargetTimeout(error)) {
+		return ProgError.transport('进入编程模式超时：请断开目标外部供电与回灌路径，检查放电、DBG 接线和编程器日志');
+	}
+	if (error instanceof ProgError && error.kind === 'timeout') {
+		return ProgError.transport('USB 等待进入编程模式超时，未再发送新命令。请确认目标不忙后重新连接编程器，勿拔 USB', true);
+	}
+	if (error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.PWR_FAULT) {
+		onEvent({ type: 'warn', message: '请检查开关后 5V_OUT、目标芯片 VCC、负载/短路与 ADC 采样' });
+		return error;
+	}
+	if (error instanceof ProgError) {
+		return error;
+	}
+	return ProgError.transport(`进入编程模式失败：${String(error)}`, true);
 }
 
 /** 按 FFBB/BC/BD 顺序读出本片 NVR 与对应寄存器（FFBB↔0FE7, FFBC↔0FE4, FFBD↔0FE5） */
@@ -431,23 +485,10 @@ async function eraseChecked(
 	return trim;
 }
 
-/** 等待固件从长命令中返回（GET_STATE 轮询），每秒检查取消令牌 */
-async function waitFirmware(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken, maxSecs: number): Promise<void> {
-	for (let i = 0; i < maxSecs; i++) {
-		await sleep(1000);
-		checkCancel(cancel);
-		try {
-			const [state, lastErr] = await client.getState();
-			onEvent({ type: 'log', message: `固件已返回：state=${state} last_error=0x${lastErr.toString(16).toUpperCase().padStart(2, '0')}` });
-			return;
-		} catch {
-			// 固件仍忙，继续等
-		}
-	}
-	throw ProgError.transport('编程器长时间无响应');
-}
-
-/** ERASE 超时恢复：固件侧擦除等待上限 60 s，上位机超时≠失败——先 GET_STATE 轮询等固件返回，再报错 */
+/**
+ * 单次整片擦除与超时纪律（官方 flow.rs erase_with_recovery）：
+ * 物理擦除只能启动一次，期间取消延后；超时结果未知，不重发、不轮询同一队列的 GET_STATE。
+ */
 async function eraseWithRecovery(
 	client: F2mcLinkClient,
 	addr: number,
@@ -455,52 +496,35 @@ async function eraseWithRecovery(
 	cancel: CancelToken,
 	permit: WritePermit
 ): Promise<void> {
+	onEvent({ type: 'warn', message: '物理擦除只能启动一次，期间取消将延后生效，请勿断电或拔 USB' });
+	checkCancel(cancel);
 	try {
 		await permit.submit(allow => client.eraseWithPermission(addr, allow), onEvent, cancel);
 	} catch (error) {
-		if (!(error instanceof ProgError && error.kind === 'timeout')) {
-			throw error;
-		}
-		onEvent({ type: 'warn', message: 'ERASE 超时：等待固件返回（最长 ~90 s）…' });
-		await waitFirmware(client, onEvent, cancel, 90);
-		throw ProgError.transport('擦除失败：目标无响应，请检查接线后重试');
-	}
-}
-
-/**
- * ENTER_PGM 超时恢复：新版固件内部最多执行三轮完整断电、上电和握手，40 s 超时覆盖最坏路径。
- * 超时后不得立即发新命令，先 GET_STATE 轮询等固件返回，再报错。
- */
-async function enterPgmWithRecovery(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
-	try {
-		await client.enterPgm();
-	} catch (error) {
 		if (error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.TIMEOUT) {
-			throw ProgError.transport('进入编程模式超时：目标未就绪（放电/上电/握手超限）。若目标板有外部供电请先断开；大电容板请人工断电后重试');
+			throw ProgError.transport('擦除 ACK 超时（固件等待上限 60 s），结果未知，未重发。请保持接线与供电、勿拔 USB，检查电压及波形', true);
 		}
-		if (!(error instanceof ProgError && error.kind === 'timeout')) {
-			throw error;
+		if (error instanceof ProgError && error.kind === 'timeout') {
+			throw ProgError.transport('USB 等待擦除响应超时，结果未知，未重发。确认目标不忙后再重新连接，勿断电或拔 USB', true);
 		}
-		onEvent({ type: 'warn', message: 'ENTER_PGM 超时：等待固件完成放电/握手重试…' });
-		await waitFirmware(client, onEvent, cancel, 15);
-		throw ProgError.transport('进入编程模式失败：目标无响应，请检查目标板供电与 DBG 接线后重试');
+		throw error;
 	}
 }
 
-/**
- * RESET_RUN 容错：编程器无复位硬件，固件恒回 UNSUPPORTED 并把状态机复位到 IDLE——
- * F2MC-LINK v1.1 起有目标电源开关 → 自动断电→上电运行用户程序。
- */
+/** RESET_RUN 容错：新固件经电源开关模拟复位并上报能力（原生/模拟兼容模式）；旧固件 UNSUPPORTED 时自行 SET_POWER 断电上电 */
 async function resetRunGraceful(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void): Promise<void> {
 	try {
 		const mode = await client.resetRun();
-		const detail = mode === 'native' ? '原生复位引脚' : '断电+上电模拟复位';
-		onEvent({ type: 'log', message: `已复位运行用户程序（${detail}）` });
+		if (mode === 'native') {
+			onEvent({ type: 'log', message: '已复位运行用户程序（原生复位引脚）' });
+		} else {
+			onEvent({ type: 'log', message: '已复位运行用户程序（当前为兼容模式：断电+上电模拟复位）' });
+		}
 	} catch (error) {
 		if (!(error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.UNSUPPORTED)) {
 			throw error;
 		}
-		onEvent({ type: 'log', message: '编程器无复位硬件，自动断电重启以运行用户程序' });
+		onEvent({ type: 'log', message: '编程器固件过旧不支持 RESET_RUN，自动断电重启以运行用户程序' });
 		await client.setPower(false);
 		await sleep(300);
 		try {
@@ -508,7 +532,7 @@ async function resetRunGraceful(client: F2mcLinkClient, onEvent: (event: FlowEve
 			onEvent({ type: 'log', message: '已自动上电，目标运行用户程序' });
 		} catch (powerError) {
 			if (powerError instanceof ProgError && powerError.kind === 'deviceStatus' && powerError.status === StatusCode.PWR_FAULT) {
-				onEvent({ type: 'warn', message: '目标电源故障（过载/短路/未接目标，已自动关断），请人工检查供电' });
+				onEvent({ type: 'warn', message: '目标电源已关闭：请检查 5V_OUT、目标 VCC、负载/短路及接线' });
 			}
 			throw powerError;
 		}
