@@ -11,7 +11,7 @@ import { CR_NVR_ADDRS, CR_RAM_ADDRS, FLASH_INIT_XX, FLASH_INIT_YY, VERIFY_SKIP }
 import { F2mcLinkClient, formatPowerStatus, PowerGrade, READ_BLOCK_MAX, WRITE_BLOCK_MAX } from './proto';
 import { Readout } from './readout';
 
-export type FlowStage = 'ping' | 'enterPgm' | 'erase' | 'flashInit' | 'crTrim' | 'write' | 'verify' | 'read' | 'secure' | 'done';
+export type FlowStage = 'ping' | 'enterPgm' | 'erase' | 'flashInit' | 'crTrim' | 'write' | 'verify' | 'read' | 'secure' | 'resetRun' | 'done';
 
 export const STAGE_LABELS: Record<FlowStage, string> = {
 	ping: '连接握手',
@@ -23,6 +23,7 @@ export const STAGE_LABELS: Record<FlowStage, string> = {
 	verify: '校验',
 	read: '读取',
 	secure: '写入安全位',
+	resetRun: '复位运行',
 	done: '完成'
 };
 
@@ -124,9 +125,10 @@ export class WritePermit {
 	/**
 	 * 提交一条擦写命令：首次以当前 approved 状态执行；若收到固件明确回包 0x0D（LowVoltage）且尚未授权，
 	 * 弹窗确认后仅重发这一条被拒命令并附 0xA5。其它任何错误（0x0C、超时、其它状态码）原样抛出绝不确认重发。
+	 * 注意：此处刻意不前置 checkCancel（对齐官方 flow.rs），否则物理擦除期间点击取消会在擦后恢复 CR 校准写回时
+	 * 被提前拦截，把芯片留在校准空白态；非延后取消点由调用方在 submit 前显式 checkCancel。
 	 */
 	public async submit(command: (allow: boolean) => Promise<void>, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<void> {
-		checkCancel(cancel);
 		try {
 			return await command(this.approved);
 		} catch (error) {
@@ -143,6 +145,12 @@ export class WritePermit {
 	}
 }
 
+async function pingAndLog(client: F2mcLinkClient, onEvent: (event: FlowEvent) => void): Promise<void> {
+	onEvent({ type: 'stage', stage: 'ping' });
+	const id = await client.ping();
+	onEvent({ type: 'log', message: `PING: ${id}，固件版本 v${client.fwVersion?.join('.') ?? '?'}` });
+}
+
 /** 完整烧录流程（擦除 + 写入 + 校验） */
 export async function program(
 	client: F2mcLinkClient,
@@ -156,12 +164,7 @@ export async function program(
 	const permit = new WritePermit(opts.confirmLowVoltage);
 	const total = image.segments.reduce((sum, segment) => sum + segment.data.length, 0);
 
-	onEvent({ type: 'stage', stage: 'ping' });
-	const id = await client.ping();
-	onEvent({ type: 'log', message: `PING: ${id}，固件版本 v${client.fwVersion?.join('.') ?? '?'}` });
-	if (id !== 'F2MC-LINK') {
-		throw ProgError.transport(`设备标识 "${id}" 不是 F2MC-LINK 编程器，已中止（可能选错了 CMSIS-DAP 设备）`);
-	}
+	await pingAndLog(client, onEvent);
 	checkCancel(cancel);
 
 	// 到达 SYNCED/单次擦除/CR 校准保护（含擦前校准备份、二次冷启动与电压预检）
@@ -169,6 +172,7 @@ export async function program(
 
 	// 写入（分块 ≤512B）
 	onEvent({ type: 'stage', stage: 'write' });
+	checkCancel(cancel);
 	let done = 0;
 	for (const segment of image.segments) {
 		let offset = 0;
@@ -202,6 +206,7 @@ export async function program(
 	}
 
 	if (opts.resetAfter) {
+		onEvent({ type: 'stage', stage: 'resetRun' });
 		checkCancel(cancel);
 		await resetRunGraceful(client, onEvent);
 	} else if (opts.writeSecure) {
@@ -226,12 +231,7 @@ export async function eraseChip(
 	confirmLowVoltage?: (mv: number) => Promise<boolean>
 ): Promise<void> {
 	const permit = new WritePermit(confirmLowVoltage);
-	onEvent({ type: 'stage', stage: 'ping' });
-	const id = await client.ping();
-	onEvent({ type: 'log', message: `PING: ${id}，固件版本 v${client.fwVersion?.join('.') ?? '?'}` });
-	if (id !== 'F2MC-LINK') {
-		throw ProgError.transport(`设备标识 "${id}" 不是 F2MC-LINK 编程器，已中止（可能选错了 CMSIS-DAP 设备）`);
-	}
+	await pingAndLog(client, onEvent);
 	checkCancel(cancel);
 
 	const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
@@ -239,41 +239,39 @@ export async function eraseChip(
 	onEvent({ type: 'stage', stage: 'done' });
 }
 
-
 /**
  * 破坏性恢复（对齐官方 v0.3.0 flow.rs recover）：
  * 单次整擦（含校准备份恢复/自洽检查）后，再做一次独立冷启动 ENTER_PGM + FLASH_INIT + verifyTrim 复验（不再擦除）。
  * 注意：会清空用户程序且不恢复用户程序，仅验证链路握手、初始化与校准自洽。
  */
 export async function recover(
-client: F2mcLinkClient,
-onEvent: (event: FlowEvent) => void,
-cancel: CancelToken,
-confirmLowVoltage?: (mv: number) => Promise<boolean>
+	client: F2mcLinkClient,
+	onEvent: (event: FlowEvent) => void,
+	cancel: CancelToken,
+	confirmLowVoltage?: (mv: number) => Promise<boolean>
 ): Promise<FlowReport> {
-const t0 = Date.now();
-onEvent({ type: 'stage', stage: 'ping' });
-await client.ping();
-checkCancel(cancel);
+	const t0 = Date.now();
+	await pingAndLog(client, onEvent);
+	checkCancel(cancel);
 
-const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
-const permit = new WritePermit(confirmLowVoltage);
-const trim = await eraseChecked(client, onEvent, cancel, report, permit);
+	const report: FlowReport = { bytesWritten: 0, bytesVerified: 0, crTrimFixed: 0, unlocked: false, elapsedSecs: 0 };
+	const permit = new WritePermit(confirmLowVoltage);
+	const trim = await eraseChecked(client, onEvent, cancel, report, permit);
 
-onEvent({ type: 'log', message: '整片擦除已应答，断电重进复验（不再擦除）' });
-onEvent({ type: 'stage', stage: 'enterPgm' });
-const disabled: RetryBudget = { available: false };
-await entryEnter(client, disabled, onEvent, cancel);
+	onEvent({ type: 'log', message: '整片擦除已应答，断电重进复验（不再擦除）' });
+	onEvent({ type: 'stage', stage: 'enterPgm' });
+	const disabled: RetryBudget = { available: false };
+	await entryEnter(client, disabled, onEvent, cancel);
 
-onEvent({ type: 'stage', stage: 'flashInit' });
-await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
-await verifyTrim(client, trim);
-checkCancel(cancel);
-onEvent({ type: 'log', message: '恢复复验通过：冷启动握手、初始化和校准读回正常（用户程序未恢复）' });
+	onEvent({ type: 'stage', stage: 'flashInit' });
+	await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
+	await verifyTrim(client, trim);
+	checkCancel(cancel);
+	onEvent({ type: 'log', message: '恢复复验通过：冷启动握手、初始化和校准读回正常（用户程序未恢复）' });
 
-onEvent({ type: 'stage', stage: 'done' });
-report.elapsedSecs = (Date.now() - t0) / 1000;
-return report;
+	onEvent({ type: 'stage', stage: 'done' });
+	report.elapsedSecs = (Date.now() - t0) / 1000;
+	return report;
 }
 
 /**
@@ -282,8 +280,7 @@ return report;
  * @returns 实际比对的数据字节数（含被跳过但计入进度的 3 字节口径，与 program 一致）
  */
 export async function verifyOnly(client: F2mcLinkClient, image: HexImage, onEvent: (event: FlowEvent) => void, cancel: CancelToken): Promise<number> {
-	onEvent({ type: 'stage', stage: 'ping' });
-	await client.ping();
+	await pingAndLog(client, onEvent);
 	onEvent({ type: 'log', message: '仅校验模式：不会擦除或写入目标；目标加锁时将直接停止' });
 	checkCancel(cancel);
 
@@ -343,8 +340,8 @@ async function readRanges(
 	if (total <= 0) {
 		throw ProgError.badParam('读取范围为空');
 	}
-	onEvent({ type: 'stage', stage: 'ping' });
-	await client.ping();
+	checkCancel(cancel);
+	await pingAndLog(client, onEvent);
 	checkCancel(cancel);
 
 	onEvent({ type: 'stage', stage: 'enterPgm' });
@@ -534,9 +531,20 @@ async function eraseChecked(
 ): Promise<TrimTriple> {
 	onEvent({ type: 'stage', stage: 'enterPgm' });
 	const budget: RetryBudget = { available: true };
-	let backup: TrimTriple | undefined;
+	let lockedAtEntry = false;
 	try {
 		await entryEnter(client, budget, onEvent, cancel);
+	} catch (error) {
+		if (!(error instanceof ProgError && error.kind === 'securityLocked')) {
+			throw error;
+		}
+		onEvent({ type: 'warn', message: '目标已加安全锁，无法预读备份校准；整片擦除解锁后只能检查校准自洽性' });
+		lockedAtEntry = true;
+	}
+
+	let backup: TrimTriple | undefined;
+	if (!lockedAtEntry) {
+		// 仅首次冷进入允许按锁片分支处理；后续预读或二次冷启动若异常报锁，直接中止，绝不丢弃备份盲擦
 		checkCancel(cancel);
 		onEvent({ type: 'log', message: '只读备份本片 CR 校准，请勿更换目标或断电' });
 		await client.flashInit(FLASH_INIT_XX, FLASH_INIT_YY);
@@ -544,12 +552,6 @@ async function eraseChecked(
 		onEvent({ type: 'log', message: `擦前 FFBB/BC/BD=${fmtBytes(saved)}，冷启动回到 62500 进行整片擦除` });
 		await entryEnter(client, budget, onEvent, cancel);
 		backup = saved;
-	} catch (error) {
-		if (!(error instanceof ProgError && error.kind === 'securityLocked')) {
-			throw error;
-		}
-		onEvent({ type: 'warn', message: '目标已加安全锁，无法预读备份校准；整片擦除解锁后只能检查校准自洽性' });
-		backup = undefined;
 	}
 
 	// 最后一次冷启动后、提交擦除前查询 5V_OUT（仅固件 >=v0.3.0 支持）；确认前不发 ERASE
@@ -565,14 +567,18 @@ async function eraseChecked(
 			case PowerGrade.Drop:
 			case PowerGrade.Warning:
 				break;
-			default:
+			default: {
 				onEvent({ type: 'warn', message: `擦除前目标电压不满足擦写窗口：${formatPowerStatus(power)}，已关闭输出并停止` });
+				let preserveScene = false;
 				try {
 					await client.setPower(false);
-				} catch {
-					// 关断失败不掩盖原始电源故障
+				} catch (powerOffError) {
+					// 关断失败不掩盖原始电源故障，但若关断本身超时/失步则须标记 preserveScene 禁止后续收尾发包
+					preserveScene = !(powerOffError instanceof ProgError) || powerOffError.preserveScene || powerOffError.kind === 'transport';
 				}
-				throw ProgError.deviceStatus(StatusCode.PWR_FAULT);
+				const base = ProgError.deviceStatus(StatusCode.PWR_FAULT);
+				throw new ProgError('deviceStatus', base.message, StatusCode.PWR_FAULT, { preserveScene });
+			}
 		}
 	}
 
@@ -658,6 +664,10 @@ async function resetRunGraceful(client: F2mcLinkClient, onEvent: (event: FlowEve
 			onEvent({ type: 'log', message: '已复位运行用户程序（当前为兼容模式：断电+上电模拟复位）' });
 		}
 	} catch (error) {
+		if (error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.PWR_FAULT) {
+			onEvent({ type: 'warn', message: '目标电源已关闭：请检查 5V_OUT、目标 VCC、负载/短路及接线' });
+			throw error;
+		}
 		if (!(error instanceof ProgError && error.kind === 'deviceStatus' && error.status === StatusCode.UNSUPPORTED)) {
 			throw error;
 		}

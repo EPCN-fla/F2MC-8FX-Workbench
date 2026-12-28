@@ -77,7 +77,7 @@ describe('f2mcLink/flow', () => {
 		for (let i = 0; i < payload.length; i++) {
 			equal(sim.flash.get(0x8000 + i), payload[i], `mismatch at ${i}`);
 		}
-		deepEqual(stages, ['ping', 'enterPgm', 'erase', 'flashInit', 'crTrim', 'write', 'verify', 'done']);
+		deepEqual(stages, ['ping', 'enterPgm', 'erase', 'flashInit', 'crTrim', 'write', 'verify', 'resetRun', 'done']);
 		equal(sim.state, SimState.IDLE); // resetAfter → RESET_RUN 归位 IDLE
 	});
 

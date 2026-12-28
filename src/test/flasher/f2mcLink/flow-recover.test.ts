@@ -38,24 +38,23 @@ describe('f2mcLink/flow recover 恢复流程', () => {
 		equal(report.bytesWritten, 0);
 		equal(report.crTrimFixed, 3);
 
-		
-// 验证序列：最后一次物理 ERASE < 最后一次独立冷启动 ENTER_PGM < 最后一次 FLASH_INIT < 最后一次校准 READ_BEGIN
-const indicesOf = (cmd: number): number[] => sim.frameLog.map((f, i) => (f[1] === cmd ? i : -1)).filter(i => i >= 0);
-const erases = indicesOf(Cmd.ERASE);
-const enters = indicesOf(Cmd.ENTER_PGM);
-const inits = indicesOf(Cmd.FLASH_INIT);
-const reads = indicesOf(Cmd.READ_BEGIN);
-const lastErase = erases[erases.length - 1];
-const lastEnter = enters[enters.length - 1];
-const lastInit = inits[inits.length - 1];
-const lastRead = reads[reads.length - 1];
-ok(lastErase < lastEnter, '最后一次 ENTER_PGM 是整擦之后的独立冷启动');
-ok(lastEnter < lastInit, '独立冷启动 ENTER_PGM 之后才执行 FLASH_INIT');
-ok(lastInit < lastRead, 'FLASH_INIT 之后读回校准做 verifyTrim 复验');
-ok(!sim.frameLog.slice(lastErase + 1).some(f => f[1] === Cmd.ERASE), '冷启动复验期间绝不二次擦除');
-});
+		// 验证序列：最后一次物理 ERASE < 最后一次独立冷启动 ENTER_PGM < 最后一次 FLASH_INIT < 最后一次校准 READ_BEGIN
+		const indicesOf = (cmd: number): number[] => sim.frameLog.map((f, i) => (f[1] === cmd ? i : -1)).filter(i => i >= 0);
+		const erases = indicesOf(Cmd.ERASE);
+		const enters = indicesOf(Cmd.ENTER_PGM);
+		const inits = indicesOf(Cmd.FLASH_INIT);
+		const reads = indicesOf(Cmd.READ_BEGIN);
+		const lastErase = erases[erases.length - 1];
+		const lastEnter = enters[enters.length - 1];
+		const lastInit = inits[inits.length - 1];
+		const lastRead = reads[reads.length - 1];
+		ok(lastErase < lastEnter, '最后一次 ENTER_PGM 是整擦之后的独立冷启动');
+		ok(lastEnter < lastInit, '独立冷启动 ENTER_PGM 之后才执行 FLASH_INIT');
+		ok(lastInit < lastRead, 'FLASH_INIT 之后读回校准做 verifyTrim 复验');
+		ok(!sim.frameLog.slice(lastErase + 1).some(f => f[1] === Cmd.ERASE), '冷启动复验期间绝不二次擦除');
+	});
 
-it('recover 贯通 WritePermit：擦除遇 0x0D 确认一次后，后续恢复校准写也按任务授权附 0xA5', async () => {
+	it('recover 贯通 WritePermit：擦除遇 0x0D 确认一次后，后续恢复校准写也按任务授权附 0xA5', async () => {
 		class EraseLowSim extends SimProgrammer {
 			public rejectedOnce = false;
 			public override async dapTransfer(request: Buffer, timeoutMs: number): Promise<Buffer> {
