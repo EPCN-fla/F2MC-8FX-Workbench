@@ -6,7 +6,7 @@
     "F2MC",
     "F2MC-8FX"
   ],
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "Fla1337",
   "engines": {
     "vscode": "^1.123.0"
@@ -129,6 +129,26 @@
         "command": "f2mc_workbench.project.removeNode",
         "title": "%f2mc_workbench.project.removeNode%",
         "icon": "$(trash)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.verify",
+        "title": "%f2mc_workbench.flasher.verify%",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.readout",
+        "title": "%f2mc_workbench.flasher.readout%",
+        "icon": "$(save)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.recover",
+        "title": "%f2mc_workbench.flasher.recover%",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "f2mc_workbench.flasher.powerStatus",
+        "title": "%f2mc_workbench.flasher.powerStatus%",
+        "icon": "$(plug)"
       }
     ],
     "configuration": {
@@ -144,20 +164,20 @@
     },
     "keybindings": [
       {
-		"command": "f2mc_workbench.project.build",
-		"key": "f7",
-		"when": "f2mc_workbench.enabled"
-	  },
+        "command": "f2mc_workbench.project.build",
+        "key": "f7",
+        "when": "fla1337.f2mc_workbench.projectActived"
+      },
       {
-		"command": "f2mc_workbench.project.download",
-		"key": "f8",
-		"when": "f2mc_workbench.enabled"
-	  },
+        "command": "f2mc_workbench.project.download",
+        "key": "f8",
+        "when": "fla1337.f2mc_workbench.projectActived"
+      },
       {
-		"command": "f2mc_workbench.project.erase",
-		"key": "f9",
-		"when": "f2mc_workbench.enabled"
-	  }
+        "command": "f2mc_workbench.project.erase",
+        "key": "f9",
+        "when": "fla1337.f2mc_workbench.projectActived"
+      }
     ],
     "menus": {
       "commandPalette": [
@@ -211,6 +231,22 @@
         {
           "command": "f2mc_workbench.project.removeNode",
           "when": "false"
+        },
+        {
+          "command": "f2mc_workbench.flasher.verify",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
+        },
+        {
+          "command": "f2mc_workbench.flasher.readout",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
+        },
+        {
+          "command": "f2mc_workbench.flasher.recover",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
+        },
+        {
+          "command": "f2mc_workbench.flasher.powerStatus",
+          "when": "f2mc_workbench.isF2mcLinkProgrammer"
         }
       ],
       "editor/title": [
@@ -399,14 +435,15 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run package",
+    "vscode:prepublish": "tsc --noEmit -p ./ && node esbuild.js --production",
     "package": "tsc --noEmit -p ./ && node esbuild.js --production",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
     "test": "vscode-test",
-    "test:flasher": "node --test \"dist/test/flasher/**/*.test.js\""
+    "test:flasher": "node --test \"dist/test/flasher/**/*.test.js\"",
+    "test:unit": "npm run compile && npm run test:flasher"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

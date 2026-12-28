@@ -1,0 +1,15 @@
+# Enforce LF line endings for all text files across platforms
+* text=auto eol=lf
+
+# Explicitly mark binary assets
+*.chm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.gz binary
+*.tgz binary
+*.zip binary
+*.vsix binary

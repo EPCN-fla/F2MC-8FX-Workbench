@@ -6,6 +6,30 @@ All notable version changes will be recorded in this file.
 
 ***
 
+### [v0.2.2]
+
+本版本重点将 F2MC-LINK 支持从旧版 v0.2.0 协议快照全面适配到 [F2MC-8FX-Programmer](https://github.com/EPCN-fla/F2MC-8FX-Programmer) **固件 v0.3.0 / 硬件 v1.2**，并对齐官方 Studio 0.3.0 的安全规则。
+
+**适配修复（安全与正确性）**:
+  - 芯片映射：改为解析 `res/896.csv` 第 40 列全部 `RC` 物理段计算 `isValidAddr`/`flashBytes`/区间描述，废弃固定 `0x1000` 下 bank 假设（修正 40 款 `0xB000` 低段型号漏烧 4KB 却报成功、81 款多认空洞、40 款连续映射容量虚报等问题）
+  - 禁区拦截：新增 `interfaceError`（FRAM/掩膜、31/35/37 不耐固定 5V 系列、20/21/22 需 10V RSTX 系列），在上电前拦截全部 49 款不适用型号（含单独擦除）；给定工程型号非法时绝不静默替换型号
+  - 镜像预检加固：严格 hex 字符（杜绝 `parseInt` 吞字）、HEX 类型与类型长度校验、首个 EOF 停止、单条记录跨 `0xFFFF` 整条硬拒绝、S-record 行首/ASCII/长度/奇偶校验；相同字节去重、冲突数据在擦前硬拒绝；超出型号映射剔除字节触发擦前显式确认弹窗；支持 `.mot`
+  - CR 校准保护：废弃擦后 RAM 盲写 NVR 的 `crTrimCheck`，改为官方 `erase_checked` 流程（擦前只读核对备份 `FFBB~BD` 与寄存器并按 `trimMask`（`MB95F63*` 为 `0x1F`）比较 → 冷启动回 62500 → 单次整擦 → 仅对擦空字节用本片备份原值恢复并复验；冲突即停不覆盖）；单独擦除同样保护恢复校准；锁片只擦一次解锁并做自洽检查
+  - 电压分级与单次授权：支持 `GET_POWER(0x14)`、`PowerGrade` 分级与版本门控（固件 `>=v0.3.0`）；支持 `0x0D PWR_CONFIRM` 合法性校验与 `0xA5` 单次授权，`stageWrite`/`commitWrite` 分离使确认后只重提被拒命令（任务级 `WritePermit`，不跨任务继承，无人值守不代确认）；补客户端 16 位地址防折返预检、`SET_CHIP` 大写与 `trimMask` 设置
+  - 重试、超时与取消纪律：收紧为仅 `PING`/`GET_STATE` 在 Transport 错误且排空干净时重试一次（超时、设备状态与擦写命令绝不重发）；`ENTER_PGM` 超时提至 70 s；彻底删除超时后轮询 `GET_STATE`（改停发并标记结果未知保留现场）；`ENTER_PGM` 仅在固件回 `TIMEOUT`、耗时 ≥10 s 且 `GET_POWER` 确认断电后允许一次冷重试；`interruptible` 白名单（仅 `ENTER_PGM`/`RESET_RUN`/`SET_POWER` 发 ABORT），实现 `finish_abort` 双响应排空收口
+  - 收尾与现场保护：结果未知/失步会话不强发 `DISCONNECT`（保留 `erase_min/max` 诊断并提示勿拔 USB），可正常通信的会话先读取记录 `GET_POWER` 极值再 `DISCONNECT`；`HidTransport.close()` 改为先关原生 HID 句柄再终止工作线程；修正 `writeSecure && !resetAfter` 与模拟复位（兼容模式）提示文案
+
+**新增**:
+  - 仅校验（`verifyOnly`，不擦除、遇锁即停）、按真实 RC 映射读取（`readFlash`/`readOut`）与导出编码（Full/Compact × Intel HEX/S-record、Full BIN，先内存编码再保存、Compact 全空不产文件）
+  - 链路恢复流程（`recover`：单次整擦与校准保护后做独立冷启动复验）
+  - 命令面板新增 4 个 F2MC-LINK 专属命令（切到 F2MC-LINK 时可见）：仅校验目标（不擦除）、读取并导出备份、链路恢复 (recover)、查询 5V_OUT 电压与擦除压降
+
+**优化与杂项**:
+  - 编程器持久化设置读取时做类型与枚举校验，脏数据逐字段安全回退；全部烧录器命令串行互斥执行，避免重复快捷键触发并发会话冲突
+  - 单独擦除在 F2MC-LINK 下无需先导入工程（按工程 `cpuName` 或弹窗手选允许型号严格校验）
+  - 修复 F7/F8/F9 快捷键因 `when` 引用从未设置的 context 而失效的问题（改用 `fla1337.f2mc_workbench.projectActived`）
+  - 新增 `npm run test:unit` 脚本；离线模拟器 `SimProgrammer` 升级为 v0.3.0 行为模型，单测扩充至覆盖校准、欠压、超时、取消、映射、解析与导出编码等场景
+
 ### [v0.2.1]
 
 **新增**:

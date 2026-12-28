@@ -17,6 +17,6 @@ export const SECURE_ADDR = 0xFFFC;
 export const CR_NVR_ADDRS: readonly number[] = [0xFFBB, 0xFFBC, 0xFFBD];
 export const CR_RAM_ADDRS: readonly number[] = [0x0FE7, 0x0FE4, 0x0FE5];
 
-// INIT DA.BIN：上位机不需要（由编程器固件内嵌执行 FLASH_INIT）。
-// 勿把 Spec Table 7-1 的 198 字节版本拷入任何代码——真机实测不可用，
-// 固件内嵌的是 YM02 嗅探提取的 141 字节版本。
+// INIT DA.BIN：上位机不需要上传 DA（由编程器固件内嵌并在 FLASH_INIT 时下载到目标）。
+// 事实核对：v0.2.0 与 v0.3.0 固件内嵌的均为 DA_SPEC_M1[198]（Spec V1.3.0 198 字节版本，
+// 已在 MB95F698K 与 MB95F636K 实测可用；DA_TABLE 的 "69"/"63" 均指向它），不是早期传闻的 141B 版本。
