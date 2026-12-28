@@ -6,6 +6,8 @@ src
 test
 toolchain
 .gitignore
+.gitattributes
+.editorconfig
 .yarnrc
 
 **/tsconfig.json
